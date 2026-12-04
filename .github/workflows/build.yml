@@ -1,0 +1,67 @@
+name: Build IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar XcodeGen
+        run: brew install xcodegen
+
+      - name: Generar proyecto Xcode
+        run: xcodegen generate
+
+      - name: Versión de Xcode
+        run: xcodebuild -version
+
+      - name: Compilar (sin firmar)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project LutCam.xcodeproj \
+            -scheme LutCam \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build | tee xcodebuild.log | grep -E "error:|warning: .*LutCam|BUILD" || true
+          test -d build/Build/Products/Release-iphoneos/LutCam.app
+
+      - name: Empaquetar IPA
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/LutCam.app Payload/
+          zip -qry LutCam.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LutCam-ipa
+          path: LutCam.ipa
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: xcodebuild.log
+
+      - name: Publicar descarga
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="build-${{ github.run_number }}"
+          gh release create "$TAG" LutCam.ipa \
+            --repo "${{ github.repository }}" \
+            --title "LUT Cam (build ${{ github.run_number }})" \
+            --notes "Descarga LutCam.ipa e instálalo con SideStore o Sideloadly." \
+            --latest

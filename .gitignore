@@ -1,0 +1,6 @@
+LutCam.xcodeproj/
+LutCam/Info.plist
+build/
+*.ipa
+Payload/
+.DS_Store
