@@ -8,6 +8,7 @@ App de cámara para iPhone: aplica tus LUTs en directo y guarda las fotos en la 
 - **0.5× / 1× / 3×** o pellizca para hacer zoom. Toca el visor para enfocar.
 - **Disparar**: botón blanco o **botones de volumen**.
 - La miniatura abre la app Fotos.
+- Botón de **filtros** (a la derecha del zoom): **Grano** (cantidad), **Tamaño** del grano y **Bloom** (brillo alrededor de las luces). Valen para todos los LUTs; el botón se pone amarillo si hay alguno activo. Doble toque en el % → lo quita.
 
 ## Añadir LUTs
 1. Mete el `.cube` en la carpeta `LUTs/` (el nombre del archivo es el nombre que sale en la app).

@@ -40,6 +40,14 @@ final class CameraModel: NSObject, ObservableObject {
     @Published private(set) var aspect: PhotoAspect =
         PhotoAspect(rawValue: UserDefaults.standard.string(forKey: "aspect") ?? "") ?? .fourThree
     @Published var message: String?
+    /// Grano y bloom (iguales para todos los LUTs).
+    @Published var look = FilmLook.load() {
+        didSet {
+            guard look != oldValue else { return }
+            look.save()
+            setLook(look)
+        }
+    }
 
     static let defaultIntensity = 0.4
     static let defaultLUTName = "Mad Max"
@@ -70,6 +78,7 @@ final class CameraModel: NSObject, ObservableObject {
     private var activeLUT: LUT?
     private var activeIntensity = Float(CameraModel.defaultIntensity)
     private var activeMirrored = false
+    private var activeLook = FilmLook.load()
 
     private func setActive(lut: LUT?, intensity: Float) {
         stateLock.lock()
@@ -84,10 +93,16 @@ final class CameraModel: NSObject, ObservableObject {
         stateLock.unlock()
     }
 
-    private func snapshot() -> (LUT?, Float, Bool) {
+    private func setLook(_ look: FilmLook) {
+        stateLock.lock()
+        activeLook = look
+        stateLock.unlock()
+    }
+
+    private func snapshot() -> (LUT?, Float, Bool, FilmLook) {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return (activeLUT, activeIntensity, activeMirrored)
+        return (activeLUT, activeIntensity, activeMirrored, activeLook)
     }
 
     // MARK: Arranque
@@ -369,7 +384,7 @@ final class CameraModel: NSObject, ObservableObject {
 
     func capture() {
         guard !switching else { return }
-        let (lut, amount, mirrored) = snapshot()
+        let (lut, amount, mirrored, look) = snapshot()
         let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90
         let aspect = self.aspect
         savingCount += 1
@@ -406,7 +421,7 @@ final class CameraModel: NSObject, ObservableObject {
 
             let id = settings.uniqueID
             let processor = PhotoProcessor(
-                lut: lut, intensity: amount, aspect: aspect, mirrored: mirrored,
+                lut: lut, intensity: amount, look: look, aspect: aspect, mirrored: mirrored,
                 colorSpace: colorSpace, context: self.photoContext,
                 willCapture: { [weak self] in
                     DispatchQueue.main.async { self?.flashShutter() }
@@ -453,9 +468,11 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         var image = CIImage(cvPixelBuffer: pixelBuffer)
-        let (lut, amount, mirrored) = snapshot()
+        let (lut, amount, mirrored, look) = snapshot()
         if mirrored { image = image.mirroredHorizontally() }
+        image = FilmEffects.bloom(image, amount: look.bloom)
         if let lut { image = lut.apply(to: image, intensity: amount) }
+        image = FilmEffects.grain(image, amount: look.grain, size: look.grainSize, seed: FilmEffects.randomSeed())
         renderer.update(image)
     }
 }
@@ -503,6 +520,7 @@ final class PhotoProcessor: NSObject, AVCapturePhotoCaptureDelegate {
 
     private let lut: LUT?
     private let intensity: Float
+    private let look: FilmLook
     private let aspect: PhotoAspect
     private let mirrored: Bool
     private let colorSpace: CGColorSpace
@@ -511,12 +529,13 @@ final class PhotoProcessor: NSObject, AVCapturePhotoCaptureDelegate {
     private let completion: (Result<UIImage, Error>) -> Void
     private var finished = false
 
-    init(lut: LUT?, intensity: Float, aspect: PhotoAspect, mirrored: Bool,
+    init(lut: LUT?, intensity: Float, look: FilmLook, aspect: PhotoAspect, mirrored: Bool,
          colorSpace: CGColorSpace, context: CIContext,
          willCapture: @escaping () -> Void,
          completion: @escaping (Result<UIImage, Error>) -> Void) {
         self.lut = lut
         self.intensity = intensity
+        self.look = look
         self.aspect = aspect
         self.mirrored = mirrored
         self.colorSpace = colorSpace
@@ -570,7 +589,9 @@ final class PhotoProcessor: NSObject, AVCapturePhotoCaptureDelegate {
             translationX: -source.extent.minX, y: -source.extent.minY))
         if mirrored { image = image.mirroredHorizontally() }
         image = image.centerCropped(longOverShort: aspect.longOverShort)
+        image = FilmEffects.bloom(image, amount: look.bloom)
         if let lut { image = lut.apply(to: image, intensity: intensity) }
+        image = FilmEffects.grain(image, amount: look.grain, size: look.grainSize, seed: FilmEffects.randomSeed())
 
         // La imagen ya está girada: orientación "normal", tamaño real y el resto de metadatos intactos.
         var properties = original

@@ -7,6 +7,7 @@ struct ContentView: View {
     @State private var pinchBase: CGFloat?
     @State private var focusPoint: CGPoint?
     @State private var focusID = 0
+    @State private var showFX = false
 
     private let headerHeight: CGFloat = 52
     private var tall: Bool { camera.aspect == .sixteenNine }
@@ -159,6 +160,10 @@ struct ContentView: View {
 
     private var controls: some View {
         VStack(spacing: 20) {
+            if showFX {
+                fxPanel
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
             zoomBar
             intensityBar
             HStack {
@@ -190,7 +195,8 @@ struct ContentView: View {
                 }
             }
             Spacer(minLength: 0)
-            Color.clear.frame(width: 64, height: 1)
+            fxButton
+                .frame(width: 64, alignment: .trailing)
         }
         .frame(height: 40)
         .padding(.horizontal, 24)
@@ -206,6 +212,53 @@ struct ContentView: View {
                 .background(Capsule().fill(Color.white.opacity(0.1)))
                 .overlay(Capsule().stroke(Color.white.opacity(0.5), lineWidth: 1))
         }
+    }
+
+    /// Abre/cierra los ajustes de grano y bloom. Amarillo si hay alguno activo.
+    private var fxButton: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.2)) { showFX.toggle() }
+        } label: {
+            let active = !camera.look.isOff
+            Image(systemName: "camera.filters")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(active ? Color.black : Color.white)
+                .frame(width: 52, height: 30)
+                .background(Capsule().fill(active ? Color.yellow : Color.white.opacity(showFX ? 0.3 : 0.1)))
+                .overlay(Capsule().stroke(Color.white.opacity(active ? 0 : 0.5), lineWidth: 1))
+        }
+    }
+
+    /// Grano (cantidad y tamaño) y bloom. Doble toque en el % → lo deja como al principio.
+    private var fxPanel: some View {
+        VStack(spacing: 6) {
+            fxRow("Grano", value: $camera.look.grain, reset: 0)
+            fxRow("Tamaño", value: $camera.look.grainSize, reset: FilmLook.defaultGrainSize)
+                .opacity(camera.look.grain < 0.005 ? 0.45 : 1)
+            fxRow("Bloom", value: $camera.look.bloom, reset: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 14).fill(Color.black.opacity(0.6)))
+        .padding(.horizontal, 12)
+    }
+
+    private func fxRow(_ title: String, value: Binding<Float>, reset: Float) -> some View {
+        HStack(spacing: 10) {
+            Text(title)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.white.opacity(0.85))
+                .frame(width: 62, alignment: .leading)
+            Slider(value: value, in: 0...1)
+                .tint(.yellow)
+            Text("\(Int((value.wrappedValue * 100).rounded()))%")
+                .font(.system(size: 14, weight: .medium).monospacedDigit())
+                .foregroundStyle(.white)
+                .frame(width: 44, alignment: .trailing)
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2) { value.wrappedValue = reset }
+        }
+        .frame(height: 30)
     }
 
     /// Cámara trasera ↔ frontal (selfie).
