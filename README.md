@@ -19,3 +19,15 @@ App de cámara para iPhone: aplica tus LUTs en directo y guarda las fotos en la 
 
 ## Instalación
 El `.ipa` sale sin firmar. Se firma e instala con SideStore, Sideloadly o AltStore usando tu Apple ID.
+
+## Actualizar desde el móvil
+En SideStore → Sources → **+** añade:
+```
+https://github.com/rykefr/lutcam/releases/latest/download/source.json
+```
+Cada push a `main` publica una versión nueva y aparece en My Apps → Update.
+
+## Créditos
+Los LUTs de película (Portra, Gold, Ektar, Fuji, Cine, Velvia, Kodachrome, Tri-X…) están generados a partir de las curvas
+espectrales publicadas de cada película con [Spectral Film LUT](https://github.com/JanLohse/spectral_film_lut) de Jan Lohse
+(licencia MIT, © Jan Lohse). Son simulaciones, no LUTs oficiales de Kodak ni Fujifilm; los nombres de las películas son marcas de sus dueños.
