@@ -10,6 +10,17 @@ struct ZoomStop: Identifiable, Hashable {
     var id: CGFloat { factor }
 }
 
+/// Formato de la foto. Igual que la cámara del iPhone: 16:9 es un recorte del sensor 4:3.
+enum PhotoAspect: String {
+    case fourThree = "4:3"
+    case sixteenNine = "16:9"
+
+    /// Ancho / alto en vertical.
+    var portraitRatio: CGFloat { self == .fourThree ? 3.0 / 4.0 : 9.0 / 16.0 }
+    /// Lado largo / lado corto.
+    var longOverShort: CGFloat { self == .fourThree ? 4.0 / 3.0 : 16.0 / 9.0 }
+}
+
 final class CameraModel: NSObject, ObservableObject {
     // MARK: Estado visible en la interfaz
     @Published private(set) var luts: [LUT] = []
@@ -24,6 +35,10 @@ final class CameraModel: NSObject, ObservableObject {
     @Published private(set) var thumbnail: UIImage?
     @Published private(set) var savingCount = 0
     @Published private(set) var cameraDenied = false
+    @Published private(set) var position: AVCaptureDevice.Position = .back
+    @Published private(set) var switching = false
+    @Published private(set) var aspect: PhotoAspect =
+        PhotoAspect(rawValue: UserDefaults.standard.string(forKey: "aspect") ?? "") ?? .fourThree
     @Published var message: String?
 
     static let defaultIntensity = 0.4
@@ -38,19 +53,23 @@ final class CameraModel: NSObject, ObservableObject {
     private let videoQueue = DispatchQueue(label: "lutcam.video", qos: .userInteractive)
     private let videoOutput = AVCaptureVideoDataOutput()
     private let photoOutput = AVCapturePhotoOutput()
-    private let photoContext = CIContext()
-    private var device: AVCaptureDevice?
+    /// Procesado de fotos en coma flotante de 16 bits para no perder calidad al aplicar el LUT.
+    private let photoContext = CIContext(options: [.workingFormat: CIFormat.RGBAh, .name: "photo"])
+    private var device: AVCaptureDevice?                 // hilo principal
     private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
     private var wideFactor: CGFloat = 1
-    private var configured = false          // solo en sessionQueue
+    private var configured = false                       // solo en sessionQueue
+    private var currentInput: AVCaptureDeviceInput?      // solo en sessionQueue
+    private var sessionDevice: AVCaptureDevice?          // solo en sessionQueue
     private var inFlight: [Int64: PhotoProcessor] = [:]  // solo en sessionQueue
     private var lutsRequested = false
     private var restoringIntensity = false
 
-    // Copia del LUT/intensidad para los hilos de vídeo y foto.
+    // Copia del LUT/intensidad/espejo para los hilos de vídeo y foto.
     private let stateLock = NSLock()
     private var activeLUT: LUT?
     private var activeIntensity = Float(CameraModel.defaultIntensity)
+    private var activeMirrored = false
 
     private func setActive(lut: LUT?, intensity: Float) {
         stateLock.lock()
@@ -59,10 +78,16 @@ final class CameraModel: NSObject, ObservableObject {
         stateLock.unlock()
     }
 
-    private func snapshot() -> (LUT?, Float) {
+    private func setMirrored(_ mirrored: Bool) {
+        stateLock.lock()
+        activeMirrored = mirrored
+        stateLock.unlock()
+    }
+
+    private func snapshot() -> (LUT?, Float, Bool) {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return (activeLUT, activeIntensity)
+        return (activeLUT, activeIntensity, activeMirrored)
     }
 
     // MARK: Arranque
@@ -91,35 +116,65 @@ final class CameraModel: NSObject, ObservableObject {
 
     private func startSession() {
         cameraDenied = false
+        let position = self.position
         sessionQueue.async {
-            if !self.configured { self.configureSession() }
+            if !self.configured { self.configureSession(position: position) }
             if self.configured, !self.session.isRunning { self.session.startRunning() }
         }
     }
 
-    private func configureSession() {
-        let types: [AVCaptureDevice.DeviceType] = [
-            .builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera,
-        ]
-        guard let device = types.lazy.compactMap({ AVCaptureDevice.default($0, for: .video, position: .back) }).first,
-              let input = try? AVCaptureDeviceInput(device: device) else {
-            DispatchQueue.main.async { self.message = "No se pudo abrir la cámara." }
-            return
-        }
-
+    private func configureSession(position: AVCaptureDevice.Position) {
         session.beginConfiguration()
         session.sessionPreset = .photo
-        if session.canAddInput(input) { session.addInput(input) }
         if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
-
         videoOutput.alwaysDiscardsLateVideoFrames = true
         videoOutput.setSampleBufferDelegate(self, queue: videoQueue)
         if session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
+        let device = attachDevice(position: position)
+        session.commitConfiguration()
+
+        guard let device else {
+            DispatchQueue.main.async { self.message = "No se pudo abrir la cámara." }
+            return
+        }
+        deviceChanged(device)
+        configured = true
+    }
+
+    /// Cambia la cámara de la sesión. Llamar entre begin/commitConfiguration, en sessionQueue.
+    private func attachDevice(position: AVCaptureDevice.Position) -> AVCaptureDevice? {
+        let types: [AVCaptureDevice.DeviceType] = position == .back
+            ? [.builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera]
+            : [.builtInWideAngleCamera]
+        guard let device = types.lazy.compactMap({ AVCaptureDevice.default($0, for: .video, position: position) }).first,
+              let input = try? AVCaptureDeviceInput(device: device) else { return nil }
+
+        let previous = currentInput
+        if let previous { session.removeInput(previous) }
+        guard session.canAddInput(input) else {
+            if let previous, session.canAddInput(previous) { session.addInput(previous) }
+            return nil
+        }
+        session.addInput(input)
+        currentInput = input
+        sessionDevice = device
+
+        // El espejo de la cámara frontal lo hacemos nosotros (vista y foto), así que aquí nada de espejo automático.
+        for connection in [videoOutput.connection(with: .video), photoOutput.connection(with: .video)].compactMap({ $0 }) {
+            if connection.isVideoMirroringSupported {
+                connection.automaticallyAdjustsVideoMirroring = false
+                connection.isVideoMirrored = false
+            }
+        }
         if let connection = videoOutput.connection(with: .video), connection.isVideoRotationAngleSupported(90) {
             connection.videoRotationAngle = 90 // vista en vertical
         }
-        session.commitConfiguration()
+        setMirrored(position == .front)
+        return device
+    }
 
+    /// Ajustes que dependen de la cámara elegida. En sessionQueue, después de commitConfiguration.
+    private func deviceChanged(_ device: AVCaptureDevice) {
         photoOutput.maxPhotoQualityPrioritization = .quality
         if let biggest = device.activeFormat.supportedMaxPhotoDimensions.max(by: {
             Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height)
@@ -130,7 +185,7 @@ final class CameraModel: NSObject, ObservableObject {
             photoOutput.isResponsiveCaptureEnabled = true
         }
 
-        // Objetivos: en el 13 Pro Max (triple cámara) salen 0.5×, 1× y 3×.
+        // Objetivos: en el 13 Pro Max (triple cámara) salen 0.5×, 1× y 3×. La frontal solo 1×.
         let switchOvers = device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat(truncating: $0) }
         let hasUltraWide = device.constituentDevices.contains { $0.deviceType == .builtInUltraWideCamera }
         let wide: CGFloat = hasUltraWide ? (switchOvers.first ?? 1) : 1
@@ -144,11 +199,10 @@ final class CameraModel: NSObject, ObservableObject {
             device.unlockForConfiguration()
         }
 
+        NotificationCenter.default.removeObserver(self, name: AVCaptureDevice.subjectAreaDidChangeNotification, object: nil)
         NotificationCenter.default.addObserver(
             self, selector: #selector(subjectAreaChanged),
             name: AVCaptureDevice.subjectAreaDidChangeNotification, object: device)
-
-        configured = true
 
         DispatchQueue.main.async {
             self.device = device
@@ -158,6 +212,38 @@ final class CameraModel: NSObject, ObservableObject {
             self.zoomLabel = CameraModel.format(1)
             self.rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
         }
+    }
+
+    /// Cambia entre cámara trasera y frontal (selfie).
+    func switchCamera() {
+        guard !switching else { return }
+        let target: AVCaptureDevice.Position = position == .back ? .front : .back
+        switching = true
+        tick()
+        sessionQueue.async {
+            guard self.configured else {
+                DispatchQueue.main.async { self.position = target; self.switching = false }
+                return
+            }
+            self.session.beginConfiguration()
+            let device = self.attachDevice(position: target)
+            self.session.commitConfiguration()
+            if let device { self.deviceChanged(device) }
+            DispatchQueue.main.async {
+                if device != nil {
+                    self.position = target
+                } else {
+                    self.message = "No se pudo cambiar de cámara."
+                }
+                self.switching = false
+            }
+        }
+    }
+
+    func toggleAspect() {
+        aspect = aspect == .fourThree ? .sixteenNine : .fourThree
+        UserDefaults.standard.set(aspect.rawValue, forKey: "aspect")
+        tick()
     }
 
     // MARK: LUTs
@@ -240,9 +326,20 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     /// Toca para enfocar. La vista está en vertical y el sensor en horizontal.
+    /// La vista llena el visor (recorta lo que sobra), así que se tiene en cuenta el formato.
     func focus(at point: CGPoint, in size: CGSize) {
         guard let device, size.width > 0, size.height > 0 else { return }
-        let devicePoint = CGPoint(x: point.y / size.height, y: 1 - point.x / size.width)
+        // El fotograma de la cámara es 3:4 en vertical; en 16:9 se ve solo la parte central.
+        let frameRatio: CGFloat = 3.0 / 4.0
+        let viewRatio = size.width / size.height
+        var x = point.x / size.width
+        let y = point.y / size.height
+        if viewRatio < frameRatio {
+            let visible = viewRatio / frameRatio
+            x = (1 - visible) / 2 + x * visible
+        }
+        if position == .front { x = 1 - x } // la vista frontal va en espejo
+        let devicePoint = CGPoint(x: y, y: 1 - x)
         sessionQueue.async {
             guard (try? device.lockForConfiguration()) != nil else { return }
             if device.isFocusPointOfInterestSupported, device.isFocusModeSupported(.continuousAutoFocus) {
@@ -257,8 +354,8 @@ final class CameraModel: NSObject, ObservableObject {
         }
     }
 
-    @objc private func subjectAreaChanged() {
-        guard let device = self.device else { return }
+    @objc private func subjectAreaChanged(_ note: Notification) {
+        guard let device = note.object as? AVCaptureDevice else { return }
         let center = CGPoint(x: 0.5, y: 0.5)
         sessionQueue.async {
             guard (try? device.lockForConfiguration()) != nil else { return }
@@ -271,8 +368,10 @@ final class CameraModel: NSObject, ObservableObject {
     // MARK: Foto
 
     func capture() {
-        let (lut, amount) = snapshot()
+        guard !switching else { return }
+        let (lut, amount, mirrored) = snapshot()
         let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90
+        let aspect = self.aspect
         savingCount += 1
 
         sessionQueue.async {
@@ -285,19 +384,30 @@ final class CameraModel: NSObject, ObservableObject {
                 connection.videoRotationAngle = angle
             }
 
+            // Máxima calidad: la foto llega SIN comprimir (BGRA) y solo se comprime una vez, al final.
             let settings: AVCapturePhotoSettings
-            if self.photoOutput.availablePhotoCodecTypes.contains(.hevc) {
+            let bgra = kCVPixelFormatType_32BGRA
+            if self.photoOutput.availablePhotoPixelFormatTypes.contains(bgra) {
+                settings = AVCapturePhotoSettings(format: [kCVPixelBufferPixelFormatTypeKey as String: bgra])
+            } else if self.photoOutput.availablePhotoCodecTypes.contains(.hevc) {
                 settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
             } else {
                 settings = AVCapturePhotoSettings()
             }
             settings.maxPhotoDimensions = self.photoOutput.maxPhotoDimensions
-            settings.photoQualityPrioritization = .balanced
+            settings.photoQualityPrioritization = self.photoOutput.maxPhotoQualityPrioritization
             if self.photoOutput.supportedFlashModes.contains(.off) { settings.flashMode = .off }
+
+            let colorSpace: CGColorSpace
+            switch self.sessionDevice?.activeColorSpace {
+            case .sRGB?: colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+            default: colorSpace = CGColorSpace(name: CGColorSpace.displayP3)!
+            }
 
             let id = settings.uniqueID
             let processor = PhotoProcessor(
-                lut: lut, intensity: amount, context: self.photoContext,
+                lut: lut, intensity: amount, aspect: aspect, mirrored: mirrored,
+                colorSpace: colorSpace, context: self.photoContext,
                 willCapture: { [weak self] in
                     DispatchQueue.main.async { self?.flashShutter() }
                 },
@@ -343,9 +453,33 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         var image = CIImage(cvPixelBuffer: pixelBuffer)
-        let (lut, amount) = snapshot()
+        let (lut, amount, mirrored) = snapshot()
+        if mirrored { image = image.mirroredHorizontally() }
         if let lut { image = lut.apply(to: image, intensity: amount) }
         renderer.update(image)
+    }
+}
+
+extension CIImage {
+    /// Espejo izquierda-derecha, dejando la imagen en el origen.
+    func mirroredHorizontally() -> CIImage {
+        let flipped = transformed(by: CGAffineTransform(scaleX: -1, y: 1))
+        return flipped.transformed(by: CGAffineTransform(translationX: -flipped.extent.minX, y: -flipped.extent.minY))
+    }
+
+    /// Recorta al centro para que el lado largo / lado corto sea `ratio` (p. ej. 16:9).
+    func centerCropped(longOverShort ratio: CGFloat) -> CIImage {
+        let e = extent
+        let landscape = e.width >= e.height
+        let long = landscape ? e.width : e.height
+        let short = landscape ? e.height : e.width
+        let targetShort = (long / ratio).rounded()
+        guard targetShort < short - 1 else { return self }
+        let rect = landscape
+            ? CGRect(x: e.minX, y: e.minY + ((short - targetShort) / 2).rounded(), width: long, height: targetShort)
+            : CGRect(x: e.minX + ((short - targetShort) / 2).rounded(), y: e.minY, width: targetShort, height: long)
+        let cropped = self.cropped(to: rect)
+        return cropped.transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
     }
 }
 
@@ -364,18 +498,28 @@ enum CaptureError: LocalizedError {
 }
 
 final class PhotoProcessor: NSObject, AVCapturePhotoCaptureDelegate {
+    /// Calidad HEIF. 0.93 en 10 bits: sin diferencias visibles con el original y unos pocos MB por foto.
+    static let heifQuality: CGFloat = 0.93
+
     private let lut: LUT?
     private let intensity: Float
+    private let aspect: PhotoAspect
+    private let mirrored: Bool
+    private let colorSpace: CGColorSpace
     private let context: CIContext
     private let willCapture: () -> Void
     private let completion: (Result<UIImage, Error>) -> Void
     private var finished = false
 
-    init(lut: LUT?, intensity: Float, context: CIContext,
+    init(lut: LUT?, intensity: Float, aspect: PhotoAspect, mirrored: Bool,
+         colorSpace: CGColorSpace, context: CIContext,
          willCapture: @escaping () -> Void,
          completion: @escaping (Result<UIImage, Error>) -> Void) {
         self.lut = lut
         self.intensity = intensity
+        self.aspect = aspect
+        self.mirrored = mirrored
+        self.colorSpace = colorSpace
         self.context = context
         self.willCapture = willCapture
         self.completion = completion
@@ -387,11 +531,11 @@ final class PhotoProcessor: NSObject, AVCapturePhotoCaptureDelegate {
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         if let error { finish(.failure(error)); return }
-        guard let data = photo.fileDataRepresentation() else { finish(.failure(CaptureError.noData)); return }
+        guard let decoded = decode(photo) else { finish(.failure(CaptureError.noData)); return }
 
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let (output, thumb) = try self.render(data)
+                let (output, thumb) = try self.render(decoded.0, properties: decoded.1)
                 self.save(output, thumbnail: thumb)
             } catch {
                 self.finish(.failure(error))
@@ -403,28 +547,54 @@ final class PhotoProcessor: NSObject, AVCapturePhotoCaptureDelegate {
         if let error { finish(.failure(error)) }
     }
 
-    private func render(_ data: Data) throws -> (Data, UIImage) {
-        guard let source = CIImage(data: data, options: [.applyOrientationProperty: true]) else {
-            throw CaptureError.decode
+    /// Imagen ya girada (orientación aplicada) + metadatos originales.
+    private func decode(_ photo: AVCapturePhoto) -> (CIImage, [String: Any])? {
+        if let buffer = photo.pixelBuffer {
+            let metadata = photo.metadata
+            var image = CIImage(cvPixelBuffer: buffer, options: [.colorSpace: colorSpace])
+            if let raw = (metadata[kCGImagePropertyOrientation as String] as? NSNumber)?.uint32Value,
+               let orientation = CGImagePropertyOrientation(rawValue: raw) {
+                image = image.oriented(orientation)
+            }
+            return (image, metadata)
         }
+        if let data = photo.fileDataRepresentation(),
+           let image = CIImage(data: data, options: [.applyOrientationProperty: true]) {
+            return (image, image.properties)
+        }
+        return nil
+    }
 
-        // La imagen ya está girada: se marca la orientación como "normal" y se conservan el resto de metadatos.
-        var properties = source.properties
+    private func render(_ source: CIImage, properties original: [String: Any]) throws -> (Data, UIImage) {
+        var image = source.transformed(by: CGAffineTransform(
+            translationX: -source.extent.minX, y: -source.extent.minY))
+        if mirrored { image = image.mirroredHorizontally() }
+        image = image.centerCropped(longOverShort: aspect.longOverShort)
+        if let lut { image = lut.apply(to: image, intensity: intensity) }
+
+        // La imagen ya está girada: orientación "normal", tamaño real y el resto de metadatos intactos.
+        var properties = original
         properties[kCGImagePropertyOrientation as String] = 1
         if var tiff = properties[kCGImagePropertyTIFFDictionary as String] as? [String: Any] {
             tiff[kCGImagePropertyTIFFOrientation as String] = 1
             properties[kCGImagePropertyTIFFDictionary as String] = tiff
         }
-
-        var image = source
-        if let lut { image = lut.apply(to: image, intensity: intensity) }
+        if var exif = properties[kCGImagePropertyExifDictionary as String] as? [String: Any] {
+            exif[kCGImagePropertyExifPixelXDimension as String] = Int(image.extent.width)
+            exif[kCGImagePropertyExifPixelYDimension as String] = Int(image.extent.height)
+            properties[kCGImagePropertyExifDictionary as String] = exif
+        }
+        properties[kCGImagePropertyPixelWidth as String] = nil
+        properties[kCGImagePropertyPixelHeight as String] = nil
         image = image.settingProperties(properties)
 
-        let colorSpace = source.colorSpace ?? CGColorSpace(name: CGColorSpace.displayP3)!
-        let options = [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.92]
+        let options = [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: PhotoProcessor.heifQuality]
 
+        // HEIF de 10 bits (sin bandas en cielos y degradados); si no se puede, HEIF de 8 bits o JPEG.
         let encoded: Data
-        if let heif = context.heifRepresentation(of: image, format: .RGBA8, colorSpace: colorSpace, options: options) {
+        if let heif10 = try? context.heif10Representation(of: image, colorSpace: colorSpace, options: options) {
+            encoded = heif10
+        } else if let heif = context.heifRepresentation(of: image, format: .RGBA8, colorSpace: colorSpace, options: options) {
             encoded = heif
         } else if let jpeg = context.jpegRepresentation(of: image, colorSpace: colorSpace, options: options) {
             encoded = jpeg

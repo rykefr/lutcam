@@ -8,18 +8,41 @@ struct ContentView: View {
     @State private var focusPoint: CGPoint?
     @State private var focusID = 0
 
+    private let headerHeight: CGFloat = 52
+    private var tall: Bool { camera.aspect == .sixteenNine }
+
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            VStack(spacing: 0) {
-                header
-                    .frame(height: 52)
-                viewfinder
-                Spacer(minLength: 12)
-                controls
+            // En 4:3 el visor va debajo de la cabecera; en 16:9 ocupa casi toda la pantalla
+            // y la cabecera y los controles van encima, como en la cámara del iPhone.
+            GeometryReader { geo in
+                ZStack(alignment: .top) {
+                    viewfinder
+                        .frame(width: geo.size.width, height: geo.size.width / camera.aspect.portraitRatio)
+                        .clipped()
+                        .padding(.top, tall ? 0 : headerHeight)
+
+                    VStack(spacing: 0) {
+                        header
+                            .frame(height: headerHeight)
+                            .background(tall ? Color.black.opacity(0.35) : Color.clear)
+                        Spacer(minLength: 0)
+                        controls
+                            .padding(.top, 16)
+                            .padding(.bottom, 10)
+                            .background {
+                                if tall {
+                                    LinearGradient(colors: [.clear, .black.opacity(0.65)],
+                                                   startPoint: .top, endPoint: .bottom)
+                                }
+                            }
+                    }
+                }
+                .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
+                .animation(.easeInOut(duration: 0.25), value: camera.aspect)
             }
-            .padding(.bottom, 10)
 
             if camera.cameraDenied {
                 deniedView
@@ -96,6 +119,12 @@ struct ContentView: View {
                     .opacity(camera.shutterFlash ? 0.85 : 0)
                     .animation(.easeOut(duration: 0.12), value: camera.shutterFlash)
                     .allowsHitTesting(false)
+
+                // Fundido al cambiar entre cámara trasera y frontal.
+                Color.black
+                    .opacity(camera.switching ? 1 : 0)
+                    .animation(.easeInOut(duration: 0.2), value: camera.switching)
+                    .allowsHitTesting(false)
             }
             .contentShape(Rectangle())
             .onTapGesture(coordinateSpace: .local) { location in
@@ -124,8 +153,6 @@ struct ContentView: View {
                     .onEnded { _ in pinchBase = nil }
             )
         }
-        .aspectRatio(3.0 / 4.0, contentMode: .fit)
-        .clipped()
     }
 
     // MARK: Controles
@@ -139,26 +166,60 @@ struct ContentView: View {
                 Spacer()
                 shutterButton
                 Spacer()
-                Color.clear.frame(width: 56, height: 56)
+                flipButton
             }
             .padding(.horizontal, 30)
         }
     }
 
     private var zoomBar: some View {
-        HStack(spacing: 12) {
-            ForEach(camera.zoomStops) { stop in
-                let active = camera.isActive(stop)
-                Button { camera.setZoom(stop.factor) } label: {
-                    Text(active ? "\(camera.zoomLabel)×" : stop.label)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(active ? Color.yellow : Color.white)
-                        .frame(width: 40, height: 40)
-                        .background(Circle().fill(Color.white.opacity(active ? 0.18 : 0.1)))
+        HStack(spacing: 0) {
+            aspectButton
+                .frame(width: 64, alignment: .leading)
+            Spacer(minLength: 0)
+            HStack(spacing: 12) {
+                ForEach(camera.zoomStops) { stop in
+                    let active = camera.isActive(stop)
+                    Button { camera.setZoom(stop.factor) } label: {
+                        Text(active ? "\(camera.zoomLabel)×" : stop.label)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(active ? Color.yellow : Color.white)
+                            .frame(width: 40, height: 40)
+                            .background(Circle().fill(Color.white.opacity(active ? 0.18 : 0.1)))
+                    }
                 }
             }
+            Spacer(minLength: 0)
+            Color.clear.frame(width: 64, height: 1)
         }
         .frame(height: 40)
+        .padding(.horizontal, 24)
+    }
+
+    /// 4:3 ↔ 16:9
+    private var aspectButton: some View {
+        Button { camera.toggleAspect() } label: {
+            Text(camera.aspect.rawValue)
+                .font(.system(size: 13, weight: .bold).monospacedDigit())
+                .foregroundStyle(.white)
+                .frame(width: 52, height: 30)
+                .background(Capsule().fill(Color.white.opacity(0.1)))
+                .overlay(Capsule().stroke(Color.white.opacity(0.5), lineWidth: 1))
+        }
+    }
+
+    /// Cámara trasera ↔ frontal (selfie).
+    private var flipButton: some View {
+        Button { camera.switchCamera() } label: {
+            Image(systemName: "arrow.triangle.2.circlepath")
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundStyle(.white)
+                .rotationEffect(.degrees(camera.position == .front ? 180 : 0))
+                .animation(.easeInOut(duration: 0.3), value: camera.position)
+                .frame(width: 56, height: 56)
+                .background(Circle().fill(Color.white.opacity(0.1)))
+        }
+        .disabled(camera.switching)
     }
 
     private var intensityBar: some View {

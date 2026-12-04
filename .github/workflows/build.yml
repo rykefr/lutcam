@@ -34,6 +34,7 @@ jobs:
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            MARKETING_VERSION="1.${{ github.run_number }}" CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
             build | tee xcodebuild.log | grep -E "error:|warning: .*LutCam|BUILD" || true
           test -d build/Build/Products/Release-iphoneos/LutCam.app
 
@@ -42,6 +43,9 @@ jobs:
           mkdir Payload
           cp -R build/Build/Products/Release-iphoneos/LutCam.app Payload/
           zip -qry LutCam.ipa Payload
+
+      - name: Fuente de SideStore (actualizaciones desde el móvil)
+        run: python3 tools/make_source.py "${{ github.repository }}" "${{ github.run_number }}" LutCam.ipa source.json
 
       - uses: actions/upload-artifact@v4
         with:
@@ -60,8 +64,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="build-${{ github.run_number }}"
-          gh release create "$TAG" LutCam.ipa \
+          gh release create "$TAG" LutCam.ipa source.json \
             --repo "${{ github.repository }}" \
-            --title "LUT Cam (build ${{ github.run_number }})" \
-            --notes "Descarga LutCam.ipa e instálalo con SideStore o Sideloadly." \
+            --title "LUT Cam 1.${{ github.run_number }}" \
+            --notes "Fuente de SideStore: https://github.com/${{ github.repository }}/releases/latest/download/source.json" \
             --latest
