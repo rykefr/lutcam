@@ -1,4 +1,5 @@
 import AVKit
+import PhotosUI
 import SwiftUI
 
 struct ContentView: View {
@@ -8,9 +9,16 @@ struct ContentView: View {
     @State private var focusPoint: CGPoint?
     @State private var focusID = 0
     @State private var showFX = false
+    @State private var showVideoSettings = false
+    @State private var pickerShown = false
+    @State private var pickedItem: PhotosPickerItem?
+    @State private var editor: EditorModel?
+    @State private var opening = false
 
     private let headerHeight: CGFloat = 52
-    private var tall: Bool { camera.aspect == .sixteenNine }
+    private var tall: Bool { camera.mode == .video || camera.aspect == .sixteenNine }
+    /// Ancho / alto del visor en vertical.
+    private var viewRatio: CGFloat { camera.mode == .video ? 9.0 / 16.0 : camera.aspect.portraitRatio }
 
     var body: some View {
         ZStack {
@@ -21,7 +29,7 @@ struct ContentView: View {
             GeometryReader { geo in
                 ZStack(alignment: .top) {
                     viewfinder
-                        .frame(width: geo.size.width, height: geo.size.width / camera.aspect.portraitRatio)
+                        .frame(width: geo.size.width, height: geo.size.width / viewRatio)
                         .clipped()
                         .padding(.top, tall ? 0 : headerHeight)
 
@@ -43,21 +51,47 @@ struct ContentView: View {
                 }
                 .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
                 .animation(.easeInOut(duration: 0.25), value: camera.aspect)
+                .animation(.easeInOut(duration: 0.25), value: camera.mode)
             }
 
             if camera.cameraDenied {
                 deniedView
             }
+
+            if opening {
+                ZStack {
+                    Color.black.opacity(0.7).ignoresSafeArea()
+                    VStack(spacing: 12) {
+                        ProgressView().tint(.white)
+                        Text("Abriendo foto…")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.8))
+                    }
+                }
+            }
         }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
-        .modifier(VolumeButtonShutter { camera.capture() })
+        .modifier(VolumeButtonShutter { if editor == nil, !opening { camera.shutterPressed() } })
         .onAppear { camera.start() }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
-            case .active: camera.start()
+            case .active: if editor == nil, !opening { camera.start() }
             case .background: camera.stop()
             default: break
+            }
+        }
+        .photosPicker(isPresented: $pickerShown, selection: $pickedItem, matching: .images,
+                      preferredItemEncoding: .current)
+        .onChange(of: pickedItem) { _, item in
+            guard let item else { return }
+            pickedItem = nil
+            openEditor(item)
+        }
+        .fullScreenCover(item: $editor, onDismiss: { camera.start() }) { model in
+            EditorView(editor: model) { thumb in
+                if let thumb { camera.setThumbnail(thumb) }
+                editor = nil
             }
         }
         .alert("Aviso", isPresented: Binding(
@@ -156,16 +190,48 @@ struct ContentView: View {
         }
     }
 
+    // MARK: Editor
+
+    private func openEditor(_ item: PhotosPickerItem) {
+        opening = true
+        camera.stop()
+        Task {
+            let data = try? await item.loadTransferable(type: Data.self)
+            await MainActor.run {
+                guard let data else {
+                    opening = false
+                    camera.message = "No se pudo abrir la foto."
+                    camera.start()
+                    return
+                }
+                EditorModel.open(data: data, luts: camera.luts) { model in
+                    opening = false
+                    if let model {
+                        editor = model
+                    } else {
+                        camera.message = "No se pudo abrir la foto."
+                        camera.start()
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: Controles
 
     private var controls: some View {
-        VStack(spacing: 20) {
+        VStack(spacing: 16) {
             if showFX {
                 fxPanel
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
+            if showVideoSettings && camera.mode == .video {
+                videoPanel
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
             zoomBar
             intensityBar
+            modeRow
             HStack {
                 thumbnailButton
                 Spacer()
@@ -179,8 +245,10 @@ struct ContentView: View {
 
     private var zoomBar: some View {
         HStack(spacing: 0) {
-            aspectButton
-                .frame(width: 64, alignment: .leading)
+            Group {
+                if camera.mode == .video { videoButton } else { aspectButton }
+            }
+            .frame(width: 64, alignment: .leading)
             Spacer(minLength: 0)
             HStack(spacing: 12) {
                 ForEach(camera.zoomStops) { stop in
@@ -214,10 +282,136 @@ struct ContentView: View {
         }
     }
 
+    /// Resolución y fps del vídeo, p. ej. "4K·30". Abre/cierra el panel para cambiarlos.
+    private var videoButton: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                showVideoSettings.toggle()
+                if showVideoSettings { showFX = false }
+            }
+        } label: {
+            Text("\(camera.activeVideo.resolution.rawValue)·\(camera.activeVideo.fps)")
+                .font(.system(size: 12, weight: .bold).monospacedDigit())
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .frame(width: 60, height: 30)
+                .background(Capsule().fill(Color.white.opacity(showVideoSettings ? 0.3 : 0.1)))
+                .overlay(Capsule().stroke(Color.white.opacity(0.5), lineWidth: 1))
+        }
+        .disabled(camera.recording)
+    }
+
+    private var videoPanel: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Text("Calidad")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .frame(width: 62, alignment: .leading)
+                ForEach(VideoResolution.allCases) { res in
+                    chip(res == .uhd ? "4K" : "1080p", selected: camera.videoResolution == res) {
+                        camera.setVideo(resolution: res)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            HStack(spacing: 8) {
+                Text("FPS")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .frame(width: 62, alignment: .leading)
+                ForEach(VideoSettings.frameRates, id: \.self) { fps in
+                    chip("\(fps)", selected: camera.videoFPS == fps) { camera.setVideo(fps: fps) }
+                }
+                Spacer(minLength: 0)
+            }
+            if camera.activeVideo.resolution != camera.videoResolution || camera.activeVideo.fps != camera.videoFPS {
+                Text("Esta cámara no llega a \(camera.videoResolution.rawValue) a \(camera.videoFPS) fps: graba a \(camera.activeVideo.resolution.rawValue) a \(camera.activeVideo.fps) fps.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.6))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: 14).fill(Color.black.opacity(0.6)))
+        .padding(.horizontal, 12)
+        .disabled(camera.recording)
+    }
+
+    private func chip(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                .foregroundStyle(selected ? Color.black : Color.white)
+                .frame(minWidth: 44)
+                .padding(.horizontal, 6)
+                .frame(height: 30)
+                .background(Capsule().fill(selected ? Color.yellow : Color.white.opacity(0.12)))
+        }
+    }
+
+    /// "Editar" a la izquierda; FOTO / VÍDEO en el centro (o el tiempo de grabación).
+    private var modeRow: some View {
+        ZStack {
+            if let start = camera.recordingStart {
+                RecordingTimer(start: start)
+            } else {
+                HStack(spacing: 24) {
+                    modeButton("FOTO", .photo)
+                    modeButton("VÍDEO", .video)
+                }
+            }
+            HStack {
+                editButton
+                Spacer()
+            }
+        }
+        .frame(height: 30)
+        .padding(.horizontal, 24)
+    }
+
+    private func modeButton(_ title: String, _ mode: CaptureMode) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                showVideoSettings = false
+                camera.setMode(mode)
+            }
+        } label: {
+            Text(title)
+                .font(.system(size: 14, weight: .semibold))
+                .kerning(1)
+                .foregroundStyle(camera.mode == mode ? Color.yellow : Color.white.opacity(0.75))
+                .frame(height: 30)
+        }
+        .disabled(camera.switching)
+    }
+
+    /// Abre la galería para editar una foto.
+    private var editButton: some View {
+        Button { pickerShown = true } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "slider.horizontal.3")
+                Text("Editar")
+            }
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(.white.opacity(0.9))
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background(Capsule().fill(Color.white.opacity(0.1)))
+        }
+        .opacity(camera.recording ? 0 : 1)
+        .disabled(camera.recording || opening)
+    }
+
     /// Abre/cierra los ajustes de grano y bloom. Amarillo si hay alguno activo.
     private var fxButton: some View {
         Button {
-            withAnimation(.easeInOut(duration: 0.2)) { showFX.toggle() }
+            withAnimation(.easeInOut(duration: 0.2)) {
+                showFX.toggle()
+                if showFX { showVideoSettings = false }
+            }
         } label: {
             let active = !camera.look.isOff
             Image(systemName: "camera.filters")
@@ -272,7 +466,7 @@ struct ContentView: View {
                 .frame(width: 56, height: 56)
                 .background(Circle().fill(Color.white.opacity(0.1)))
         }
-        .disabled(camera.switching)
+        .disabled(camera.switching || camera.recording)
     }
 
     private var intensityBar: some View {
@@ -292,10 +486,18 @@ struct ContentView: View {
     }
 
     private var shutterButton: some View {
-        Button { camera.capture() } label: {
+        Button { camera.shutterPressed() } label: {
             ZStack {
                 Circle().stroke(Color.white, lineWidth: 4).frame(width: 78, height: 78)
-                Circle().fill(Color.white).frame(width: 64, height: 64)
+                if camera.mode == .photo {
+                    Circle().fill(Color.white).frame(width: 64, height: 64)
+                } else {
+                    // Vídeo: círculo rojo; grabando, cuadrado rojo (como la cámara del iPhone).
+                    RoundedRectangle(cornerRadius: camera.recording ? 6 : 32)
+                        .fill(Color.red)
+                        .frame(width: camera.recording ? 30 : 64, height: camera.recording ? 30 : 64)
+                        .animation(.easeInOut(duration: 0.2), value: camera.recording)
+                }
             }
         }
         .buttonStyle(ShutterStyle())
@@ -337,6 +539,29 @@ struct ContentView: View {
         .foregroundStyle(.white)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black)
+    }
+}
+
+/// Tiempo de grabación (mm:ss).
+private struct RecordingTimer: View {
+    let start: Date
+
+    var body: some View {
+        TimelineView(.periodic(from: start, by: 1)) { context in
+            let total = max(0, Int(context.date.timeIntervalSince(start)))
+            let text = total >= 3600
+                ? String(format: "%d:%02d:%02d", total / 3600, total / 60 % 60, total % 60)
+                : String(format: "%02d:%02d", total / 60, total % 60)
+            HStack(spacing: 7) {
+                Circle().fill(Color.red).frame(width: 8, height: 8)
+                Text(text)
+            }
+            .font(.system(size: 15, weight: .semibold).monospacedDigit())
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .frame(height: 28)
+            .background(Capsule().fill(Color.red.opacity(0.35)))
+        }
     }
 }
 

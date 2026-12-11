@@ -53,7 +53,8 @@ source = {
                 "entitlements": [],
                 "privacy": {
                     "NSCameraUsageDescription": "LUT Cam usa la cámara para hacer fotos con tus LUTs.",
-                    "NSPhotoLibraryAddUsageDescription": "LUT Cam guarda tus fotos en la galería.",
+                    "NSPhotoLibraryAddUsageDescription": "LUT Cam guarda tus fotos y vídeos en la galería.",
+                    "NSMicrophoneUsageDescription": "LUT Cam usa el micrófono para grabar el sonido de tus vídeos.",
                 },
             },
         }

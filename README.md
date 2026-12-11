@@ -1,6 +1,6 @@
 # LUT Cam
 
-App de cámara para iPhone: aplica tus LUTs en directo y guarda las fotos en la galería.
+App de cámara para iPhone: aplica tus LUTs en directo y guarda las fotos y vídeos en la galería. Incluye un editor de fotos.
 
 ## Uso
 - **Desliza** a izquierda/derecha sobre el visor (o toca las flechas) para cambiar de LUT.
@@ -8,6 +8,8 @@ App de cámara para iPhone: aplica tus LUTs en directo y guarda las fotos en la 
 - **0.5× / 1× / 3×** o pellizca para hacer zoom. Toca el visor para enfocar.
 - **Disparar**: botón blanco o **botones de volumen**.
 - La miniatura abre la app Fotos.
+- **FOTO / VÍDEO** encima del disparador. En vídeo, el botón de la izquierda del zoom (p. ej. `4K·30`) cambia entre **1080p / 4K** y **24 / 25 / 30 / 60 fps**. El vídeo se graba con el LUT, el grano y el bloom ya aplicados (HEVC, con sonido).
+- **Editar** (abajo a la izquierda): abre la galería y edita cualquier foto: perfiles (tus LUTs), luz con histograma, color, mezcla de color por tonos, gradación de color, detalle, efectos y recorte/enderezar. **Auto** da un punto de partida, mantén el dedo sobre la foto para ver la original, deshacer/rehacer arriba. **Guardar** crea una copia nueva; la original no se toca.
 - Botón de **filtros** (a la derecha del zoom): **Grano** (cantidad), **Tamaño** del grano y **Bloom** (brillo alrededor de las luces). Valen para todos los LUTs; el botón se pone amarillo si hay alguno activo. Doble toque en el % → lo quita.
 
 ## Añadir LUTs

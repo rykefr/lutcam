@@ -40,6 +40,15 @@ final class CameraModel: NSObject, ObservableObject {
     @Published private(set) var aspect: PhotoAspect =
         PhotoAspect(rawValue: UserDefaults.standard.string(forKey: "aspect") ?? "") ?? .fourThree
     @Published var message: String?
+    // Vídeo
+    @Published private(set) var mode: CaptureMode = .photo
+    @Published private(set) var videoResolution = VideoSettings.savedResolution
+    @Published private(set) var videoFPS = VideoSettings.savedFPS
+    /// Lo que de verdad graba la cámara (la frontal puede no llegar a 4K/60).
+    @Published private(set) var activeVideo: (resolution: VideoResolution, fps: Int) =
+        (VideoSettings.savedResolution, VideoSettings.savedFPS)
+    @Published private(set) var recording = false
+    @Published private(set) var recordingStart: Date?
     /// Grano y bloom (iguales para todos los LUTs).
     @Published var look = FilmLook.load() {
         didSet {
@@ -61,6 +70,9 @@ final class CameraModel: NSObject, ObservableObject {
     private let videoQueue = DispatchQueue(label: "lutcam.video", qos: .userInteractive)
     private let videoOutput = AVCaptureVideoDataOutput()
     private let photoOutput = AVCapturePhotoOutput()
+    private let audioOutput = AVCaptureAudioDataOutput()
+    private let videoContext = CIContext(options: [.cacheIntermediates: false, .name: "video"])
+    private static let rec709 = CGColorSpace(name: CGColorSpace.itur_709)!
     /// Procesado de fotos en coma flotante de 16 bits para no perder calidad al aplicar el LUT.
     private let photoContext = CIContext(options: [.workingFormat: CIFormat.RGBAh, .name: "photo"])
     private var device: AVCaptureDevice?                 // hilo principal
@@ -70,6 +82,11 @@ final class CameraModel: NSObject, ObservableObject {
     private var currentInput: AVCaptureDeviceInput?      // solo en sessionQueue
     private var sessionDevice: AVCaptureDevice?          // solo en sessionQueue
     private var inFlight: [Int64: PhotoProcessor] = [:]  // solo en sessionQueue
+    private var audioInput: AVCaptureDeviceInput?        // solo en sessionQueue
+    private var sessionMode: CaptureMode = .photo        // solo en sessionQueue
+    private var sessionVideo: (VideoResolution, Int) = (.uhd, 30) // solo en sessionQueue
+    private var recorder: VideoRecorder?                 // solo en videoQueue
+    private var pendingRecording: (transform: CGAffineTransform, fps: Int)? // solo en videoQueue
     private var lutsRequested = false
     private var restoringIntensity = false
 
@@ -124,6 +141,7 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     func stop() {
+        if recording { stopRecording() }
         sessionQueue.async {
             if self.session.isRunning { self.session.stopRunning() }
         }
@@ -132,20 +150,25 @@ final class CameraModel: NSObject, ObservableObject {
     private func startSession() {
         cameraDenied = false
         let position = self.position
+        let mode = self.mode
+        let video = (videoResolution, videoFPS)
         sessionQueue.async {
-            if !self.configured { self.configureSession(position: position) }
+            self.sessionVideo = video
+            if !self.configured { self.configureSession(position: position, mode: mode) }
             if self.configured, !self.session.isRunning { self.session.startRunning() }
         }
     }
 
-    private func configureSession(position: AVCaptureDevice.Position) {
+    private func configureSession(position: AVCaptureDevice.Position, mode: CaptureMode) {
         session.beginConfiguration()
         session.sessionPreset = .photo
-        if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
+        if mode == .photo, session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
         videoOutput.alwaysDiscardsLateVideoFrames = true
         videoOutput.setSampleBufferDelegate(self, queue: videoQueue)
         if session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
+        audioOutput.setSampleBufferDelegate(self, queue: videoQueue)
         let device = attachDevice(position: position)
+        if let device { applyMode(mode, device: device) }
         session.commitConfiguration()
 
         guard let device else {
@@ -173,31 +196,112 @@ final class CameraModel: NSObject, ObservableObject {
         session.addInput(input)
         currentInput = input
         sessionDevice = device
+        configureConnections()
+        setMirrored(position == .front)
+        return device
+    }
 
-        // El espejo de la cámara frontal lo hacemos nosotros (vista y foto), así que aquí nada de espejo automático.
+    /// Espejo, giro y estabilización de las salidas. Entre begin/commitConfiguration, en sessionQueue.
+    private func configureConnections() {
+        // El espejo de la cámara frontal lo hacemos nosotros (vista, foto y vídeo), así que aquí nada de espejo automático.
         for connection in [videoOutput.connection(with: .video), photoOutput.connection(with: .video)].compactMap({ $0 }) {
             if connection.isVideoMirroringSupported {
                 connection.automaticallyAdjustsVideoMirroring = false
                 connection.isVideoMirrored = false
             }
         }
-        if let connection = videoOutput.connection(with: .video), connection.isVideoRotationAngleSupported(90) {
-            connection.videoRotationAngle = 90 // vista en vertical
+        if let connection = videoOutput.connection(with: .video) {
+            if connection.isVideoRotationAngleSupported(90) {
+                connection.videoRotationAngle = 90 // vista en vertical
+            }
+            if connection.isVideoStabilizationSupported {
+                connection.preferredVideoStabilizationMode = sessionMode == .video ? .auto : .off
+            }
         }
-        setMirrored(position == .front)
-        return device
+    }
+
+    /// Prepara la sesión para foto o vídeo. Entre begin/commitConfiguration, en sessionQueue.
+    private func applyMode(_ mode: CaptureMode, device: AVCaptureDevice) {
+        sessionMode = mode
+        if mode == .video {
+            if session.outputs.contains(photoOutput) { session.removeOutput(photoOutput) }
+            attachAudio()
+            session.automaticallyConfiguresCaptureDeviceForWideColor = false
+            applyVideoFormat(device)
+        } else {
+            detachAudio()
+            if !session.outputs.contains(photoOutput), session.canAddOutput(photoOutput) {
+                session.addOutput(photoOutput)
+            }
+            session.automaticallyConfiguresCaptureDeviceForWideColor = true
+            if session.canSetSessionPreset(.photo) { session.sessionPreset = .photo }
+        }
+        configureConnections()
+    }
+
+    private func attachAudio() {
+        if audioInput == nil, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+           let mic = AVCaptureDevice.default(for: .audio),
+           let input = try? AVCaptureDeviceInput(device: mic),
+           session.canAddInput(input) {
+            session.addInput(input)
+            audioInput = input
+        }
+        if audioInput != nil, !session.outputs.contains(audioOutput), session.canAddOutput(audioOutput) {
+            session.addOutput(audioOutput)
+        }
+    }
+
+    private func detachAudio() {
+        if let audioInput {
+            session.removeInput(audioInput)
+            self.audioInput = nil
+        }
+        if session.outputs.contains(audioOutput) { session.removeOutput(audioOutput) }
+    }
+
+    /// Elige el formato de vídeo (1080/4K y fps). Si la cámara no llega, baja a lo más parecido.
+    private func applyVideoFormat(_ device: AVCaptureDevice) {
+        let (resolution, fps) = sessionVideo
+        let attempts: [(VideoResolution, Int)] = [(resolution, fps), (resolution, 30), (.hd, fps), (.hd, 30)]
+        for (res, rate) in attempts {
+            guard let format = CameraModel.videoFormat(device, res, rate) else { continue }
+            guard (try? device.lockForConfiguration()) != nil else { return }
+            device.activeFormat = format
+            let duration = CMTime(value: 1, timescale: CMTimeScale(rate))
+            device.activeVideoMinFrameDuration = duration
+            device.activeVideoMaxFrameDuration = duration
+            if format.supportedColorSpaces.contains(.sRGB) { device.activeColorSpace = .sRGB }
+            device.unlockForConfiguration()
+            DispatchQueue.main.async { self.activeVideo = (res, rate) }
+            return
+        }
+    }
+
+    private static func videoFormat(_ device: AVCaptureDevice, _ resolution: VideoResolution, _ fps: Int) -> AVCaptureDevice.Format? {
+        let (long, short) = resolution.dimensions
+        let rate = Double(fps)
+        let matches = device.formats.filter { format in
+            let d = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            return d.width == long && d.height == short
+                && CMFormatDescriptionGetMediaSubType(format.formatDescription) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                && format.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= rate && rate <= $0.maxFrameRate }
+        }
+        return matches.last { !$0.isVideoBinned } ?? matches.last
     }
 
     /// Ajustes que dependen de la cámara elegida. En sessionQueue, después de commitConfiguration.
     private func deviceChanged(_ device: AVCaptureDevice) {
-        photoOutput.maxPhotoQualityPrioritization = .quality
-        if let biggest = device.activeFormat.supportedMaxPhotoDimensions.max(by: {
-            Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height)
-        }) {
-            photoOutput.maxPhotoDimensions = biggest
-        }
-        if photoOutput.isResponsiveCaptureSupported {
-            photoOutput.isResponsiveCaptureEnabled = true
+        if session.outputs.contains(photoOutput) {
+            photoOutput.maxPhotoQualityPrioritization = .quality
+            if let biggest = device.activeFormat.supportedMaxPhotoDimensions.max(by: {
+                Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height)
+            }) {
+                photoOutput.maxPhotoDimensions = biggest
+            }
+            if photoOutput.isResponsiveCaptureSupported {
+                photoOutput.isResponsiveCaptureEnabled = true
+            }
         }
 
         // Objetivos: en el 13 Pro Max (triple cámara) salen 0.5×, 1× y 3×. La frontal solo 1×.
@@ -231,7 +335,7 @@ final class CameraModel: NSObject, ObservableObject {
 
     /// Cambia entre cámara trasera y frontal (selfie).
     func switchCamera() {
-        guard !switching else { return }
+        guard !switching, !recording else { return }
         let target: AVCaptureDevice.Position = position == .back ? .front : .back
         switching = true
         tick()
@@ -242,6 +346,7 @@ final class CameraModel: NSObject, ObservableObject {
             }
             self.session.beginConfiguration()
             let device = self.attachDevice(position: target)
+            if let device { self.applyMode(self.sessionMode, device: device) }
             self.session.commitConfiguration()
             if let device { self.deviceChanged(device) }
             DispatchQueue.main.async {
@@ -253,6 +358,59 @@ final class CameraModel: NSObject, ObservableObject {
                 self.switching = false
             }
         }
+    }
+
+    /// Foto ↔ vídeo. La primera vez que se pasa a vídeo pide permiso para el micro.
+    func setMode(_ newMode: CaptureMode) {
+        guard newMode != mode, !recording, !switching else { return }
+        switching = true
+        tick()
+        let proceed = {
+            self.mode = newMode
+            self.sessionQueue.async {
+                guard self.configured, let device = self.sessionDevice else {
+                    DispatchQueue.main.async { self.switching = false }
+                    return
+                }
+                self.session.beginConfiguration()
+                self.applyMode(newMode, device: device)
+                self.session.commitConfiguration()
+                self.deviceChanged(device)
+                DispatchQueue.main.async { self.switching = false }
+            }
+        }
+        if newMode == .video, AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { _ in DispatchQueue.main.async(execute: proceed) }
+        } else {
+            proceed()
+        }
+    }
+
+    /// 1080/4K y fps del vídeo.
+    func setVideo(resolution: VideoResolution? = nil, fps: Int? = nil) {
+        guard !recording else { return }
+        if let resolution {
+            videoResolution = resolution
+            UserDefaults.standard.set(resolution.rawValue, forKey: "videoResolution")
+        }
+        if let fps {
+            videoFPS = fps
+            UserDefaults.standard.set(fps, forKey: "videoFPS")
+        }
+        tick()
+        let video = (videoResolution, videoFPS)
+        sessionQueue.async {
+            self.sessionVideo = video
+            guard self.configured, self.sessionMode == .video, let device = self.sessionDevice else { return }
+            self.session.beginConfiguration()
+            self.applyVideoFormat(device)
+            self.session.commitConfiguration()
+            self.deviceChanged(device)
+        }
+    }
+
+    func setThumbnail(_ image: UIImage) {
+        thumbnail = image
     }
 
     func toggleAspect() {
@@ -344,8 +502,8 @@ final class CameraModel: NSObject, ObservableObject {
     /// La vista llena el visor (recorta lo que sobra), así que se tiene en cuenta el formato.
     func focus(at point: CGPoint, in size: CGSize) {
         guard let device, size.width > 0, size.height > 0 else { return }
-        // El fotograma de la cámara es 3:4 en vertical; en 16:9 se ve solo la parte central.
-        let frameRatio: CGFloat = 3.0 / 4.0
+        // El fotograma de la cámara es 3:4 en vertical (9:16 en vídeo); en 16:9 se ve solo la parte central.
+        let frameRatio: CGFloat = mode == .video ? 9.0 / 16.0 : 3.0 / 4.0
         let viewRatio = size.width / size.height
         var x = point.x / size.width
         let y = point.y / size.height
@@ -382,8 +540,13 @@ final class CameraModel: NSObject, ObservableObject {
 
     // MARK: Foto
 
+    /// Botón del obturador (y botones de volumen): foto, o empezar/parar la grabación.
+    func shutterPressed() {
+        if mode == .photo { capture() } else if recording { stopRecording() } else { startRecording() }
+    }
+
     func capture() {
-        guard !switching else { return }
+        guard !switching, mode == .photo else { return }
         let (lut, amount, mirrored, look) = snapshot()
         let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90
         let aspect = self.aspect
@@ -434,6 +597,82 @@ final class CameraModel: NSObject, ObservableObject {
         }
     }
 
+    // MARK: Vídeo
+
+    private func startRecording() {
+        guard mode == .video, !switching, !recording else { return }
+        // El vídeo sale en vertical; si el móvil está de lado, se gira con los metadatos (sin perder calidad).
+        let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90
+        var degrees = angle - 90
+        if position == .front { degrees = -degrees } // la frontal va en espejo: gira al revés
+        let transform = CGAffineTransform(rotationAngle: degrees * .pi / 180)
+        let fps = activeVideo.fps
+        recording = true
+        recordingStart = Date()
+        UIApplication.shared.isIdleTimerDisabled = true
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        videoQueue.async { self.pendingRecording = (transform, fps) }
+    }
+
+    private func stopRecording() {
+        guard recording else { return }
+        recording = false
+        recordingStart = nil
+        UIApplication.shared.isIdleTimerDisabled = false
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        savingCount += 1
+
+        // Que el vídeo se termine de guardar aunque la app pase a segundo plano.
+        var task = UIBackgroundTaskIdentifier.invalid
+        task = UIApplication.shared.beginBackgroundTask(withName: "LutCam.video") {
+            UIApplication.shared.endBackgroundTask(task)
+            task = .invalid
+        }
+        let done: (Result<UIImage?, Error>?) -> Void = { result in
+            DispatchQueue.main.async {
+                self.savingCount = max(0, self.savingCount - 1)
+                switch result {
+                case .success(let thumb)?: if let thumb { self.thumbnail = thumb }
+                case .failure(let error)?: self.message = error.localizedDescription
+                case nil: break
+                }
+                if task != .invalid {
+                    UIApplication.shared.endBackgroundTask(task)
+                    task = .invalid
+                }
+            }
+        }
+
+        videoQueue.async {
+            self.pendingRecording = nil
+            guard let recorder = self.recorder else { done(nil); return }
+            self.recorder = nil
+            recorder.finish { result in
+                switch result {
+                case .failure(let error):
+                    done(.failure(error))
+                case .success(let url):
+                    VideoRecorder.thumbnail(for: url) { thumb in
+                        PhotoProcessor.addToLibrary(.video(url)) { error in
+                            if let error {
+                                try? FileManager.default.removeItem(at: url)
+                                done(.failure(error))
+                            } else {
+                                done(.success(thumb))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func recordingFailed() {
+        guard recording else { return }
+        stopRecording()
+        message = RecordingError.failed.localizedDescription
+    }
+
     private func flashShutter() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         shutterFlash = true
@@ -464,8 +703,13 @@ final class CameraModel: NSObject, ObservableObject {
 
 // MARK: - Vista previa en directo
 
-extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
+extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
+    /// Llega por videoQueue: fotogramas de la cámara y, al grabar vídeo, también el audio.
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        if output === audioOutput {
+            recorder?.appendAudio(sampleBuffer)
+            return
+        }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         var image = CIImage(cvPixelBuffer: pixelBuffer)
         let (lut, amount, mirrored, look) = snapshot()
@@ -473,6 +717,32 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
         image = FilmEffects.bloom(image, amount: look.bloom)
         if let lut { image = lut.apply(to: image, intensity: amount) }
         image = FilmEffects.grain(image, amount: look.grain, size: look.grainSize, seed: FilmEffects.randomSeed())
+
+        if let pending = pendingRecording {
+            pendingRecording = nil
+            let audioSettings: [String: Any]? = audioOutput.connections.isEmpty ? nil
+                : audioOutput.recommendedAudioSettingsForAssetWriter(writingTo: .mov) as? [String: Any]
+            recorder = try? VideoRecorder(
+                width: CVPixelBufferGetWidth(pixelBuffer), height: CVPixelBufferGetHeight(pixelBuffer),
+                fps: pending.fps, transform: pending.transform, audioSettings: audioSettings)
+            if recorder == nil {
+                DispatchQueue.main.async { self.recordingFailed() }
+            }
+        }
+
+        if let recorder {
+            let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            if let rendered = recorder.appendVideo(image, time: time, context: videoContext) {
+                // El visor enseña exactamente lo que se graba (y así no se procesa dos veces).
+                renderer.update(CIImage(cvPixelBuffer: rendered, options: [.colorSpace: CameraModel.rec709]))
+                return
+            }
+            if recorder.failed {
+                self.recorder = nil
+                recorder.finish { _ in } // borra el archivo a medias
+                DispatchQueue.main.async { self.recordingFailed() }
+            }
+        }
         renderer.update(image)
     }
 }
@@ -593,35 +863,8 @@ final class PhotoProcessor: NSObject, AVCapturePhotoCaptureDelegate {
         if let lut { image = lut.apply(to: image, intensity: intensity) }
         image = FilmEffects.grain(image, amount: look.grain, size: look.grainSize, seed: FilmEffects.randomSeed())
 
-        // La imagen ya está girada: orientación "normal", tamaño real y el resto de metadatos intactos.
-        var properties = original
-        properties[kCGImagePropertyOrientation as String] = 1
-        if var tiff = properties[kCGImagePropertyTIFFDictionary as String] as? [String: Any] {
-            tiff[kCGImagePropertyTIFFOrientation as String] = 1
-            properties[kCGImagePropertyTIFFDictionary as String] = tiff
-        }
-        if var exif = properties[kCGImagePropertyExifDictionary as String] as? [String: Any] {
-            exif[kCGImagePropertyExifPixelXDimension as String] = Int(image.extent.width)
-            exif[kCGImagePropertyExifPixelYDimension as String] = Int(image.extent.height)
-            properties[kCGImagePropertyExifDictionary as String] = exif
-        }
-        properties[kCGImagePropertyPixelWidth as String] = nil
-        properties[kCGImagePropertyPixelHeight as String] = nil
-        image = image.settingProperties(properties)
-
-        let options = [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: PhotoProcessor.heifQuality]
-
-        // HEIF de 10 bits (sin bandas en cielos y degradados); si no se puede, HEIF de 8 bits o JPEG.
-        let encoded: Data
-        if let heif10 = try? context.heif10Representation(of: image, colorSpace: colorSpace, options: options) {
-            encoded = heif10
-        } else if let heif = context.heifRepresentation(of: image, format: .RGBA8, colorSpace: colorSpace, options: options) {
-            encoded = heif
-        } else if let jpeg = context.jpegRepresentation(of: image, colorSpace: colorSpace, options: options) {
-            encoded = jpeg
-        } else {
-            throw CaptureError.encode
-        }
+        image = image.settingProperties(PhotoProcessor.uprightProperties(original, size: image.extent.size))
+        let encoded = try PhotoProcessor.encode(image, colorSpace: colorSpace, context: context)
 
         let scale = 240 / max(image.extent.width, image.extent.height)
         let small = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
@@ -630,21 +873,12 @@ final class PhotoProcessor: NSObject, AVCapturePhotoCaptureDelegate {
     }
 
     private func save(_ data: Data, thumbnail: UIImage) {
-        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
-            guard status == .authorized || status == .limited else {
-                self.finish(.failure(CaptureError.photosDenied))
-                return
+        PhotoProcessor.addToLibrary(.photo(data)) { error in
+            if let error {
+                self.finish(.failure(error))
+            } else {
+                self.finish(.success(thumbnail))
             }
-            PHPhotoLibrary.shared().performChanges({
-                let request = PHAssetCreationRequest.forAsset()
-                request.addResource(with: .photo, data: data, options: nil)
-            }, completionHandler: { success, error in
-                if success {
-                    self.finish(.success(thumbnail))
-                } else {
-                    self.finish(.failure(error ?? CaptureError.encode))
-                }
-            })
         }
     }
 
@@ -653,6 +887,69 @@ final class PhotoProcessor: NSObject, AVCapturePhotoCaptureDelegate {
             guard !self.finished else { return }
             self.finished = true
             self.completion(result)
+        }
+    }
+}
+
+// MARK: - Guardado compartido (cámara, vídeo y editor)
+
+enum LibraryItem {
+    case photo(Data)
+    case video(URL)
+}
+
+extension PhotoProcessor {
+    /// La imagen ya está girada: orientación "normal", tamaño real y el resto de metadatos intactos.
+    static func uprightProperties(_ original: [String: Any], size: CGSize) -> [String: Any] {
+        var properties = original
+        properties[kCGImagePropertyOrientation as String] = 1
+        if var tiff = properties[kCGImagePropertyTIFFDictionary as String] as? [String: Any] {
+            tiff[kCGImagePropertyTIFFOrientation as String] = 1
+            properties[kCGImagePropertyTIFFDictionary as String] = tiff
+        }
+        if var exif = properties[kCGImagePropertyExifDictionary as String] as? [String: Any] {
+            exif[kCGImagePropertyExifPixelXDimension as String] = Int(size.width)
+            exif[kCGImagePropertyExifPixelYDimension as String] = Int(size.height)
+            properties[kCGImagePropertyExifDictionary as String] = exif
+        }
+        properties[kCGImagePropertyPixelWidth as String] = nil
+        properties[kCGImagePropertyPixelHeight as String] = nil
+        return properties
+    }
+
+    /// HEIF de 10 bits (sin bandas en cielos y degradados); si no se puede, HEIF de 8 bits o JPEG.
+    static func encode(_ image: CIImage, colorSpace: CGColorSpace, context: CIContext) throws -> Data {
+        let options = [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: heifQuality]
+        if let heif10 = try? context.heif10Representation(of: image, colorSpace: colorSpace, options: options) {
+            return heif10
+        } else if let heif = context.heifRepresentation(of: image, format: .RGBA8, colorSpace: colorSpace, options: options) {
+            return heif
+        } else if let jpeg = context.jpegRepresentation(of: image, colorSpace: colorSpace, options: options) {
+            return jpeg
+        }
+        throw CaptureError.encode
+    }
+
+    /// Añade una foto o un vídeo a la galería. `completion` llega en cualquier hilo (nil = todo bien).
+    static func addToLibrary(_ item: LibraryItem, completion: @escaping (Error?) -> Void) {
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            guard status == .authorized || status == .limited else {
+                completion(CaptureError.photosDenied)
+                return
+            }
+            PHPhotoLibrary.shared().performChanges({
+                let request = PHAssetCreationRequest.forAsset()
+                switch item {
+                case .photo(let data):
+                    request.addResource(with: .photo, data: data, options: nil)
+                case .video(let url):
+                    let options = PHAssetResourceCreationOptions()
+                    options.shouldMoveFile = true
+                    request.addResource(with: .video, fileURL: url, options: options)
+                }
+            }, completionHandler: { success, error in
+                completion(success ? nil : (error ?? CaptureError.encode))
+            })
         }
     }
 }

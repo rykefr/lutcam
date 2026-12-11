@@ -10,10 +10,13 @@ final class PreviewRenderer: NSObject, MTKViewDelegate {
     private let lock = NSLock()
     private var latest: CIImage?
     private var hasNewFrame = false
+    /// false: rellena la vista (cámara). true: la imagen entera, con bandas negras (editor).
+    let fit: Bool
 
     private static let outputSpace = CGColorSpace(name: CGColorSpace.sRGB)!
 
-    override init() {
+    init(fit: Bool = false) {
+        self.fit = fit
         let device = MTLCreateSystemDefaultDevice()
         self.device = device
         self.queue = device?.makeCommandQueue()
@@ -32,7 +35,12 @@ final class PreviewRenderer: NSObject, MTKViewDelegate {
         lock.unlock()
     }
 
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+    /// Si cambia el tamaño de la vista, vuelve a dibujar el último fotograma.
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        lock.lock()
+        if latest != nil { hasNewFrame = true }
+        lock.unlock()
+    }
 
     func draw(in view: MTKView) {
         lock.lock()
@@ -48,8 +56,11 @@ final class PreviewRenderer: NSObject, MTKViewDelegate {
         let extent = image.extent
         guard extent.width > 0, extent.height > 0, size.width > 0, size.height > 0 else { return }
 
-        // Rellenar la vista manteniendo proporción (la vista ya es 3:4 como el sensor).
-        let scale = max(size.width / extent.width, size.height / extent.height)
+        // Rellenar la vista manteniendo proporción (la vista ya es 3:4 como el sensor),
+        // o en el editor, que se vea la foto entera.
+        let scale = fit
+            ? min(size.width / extent.width, size.height / extent.height)
+            : max(size.width / extent.width, size.height / extent.height)
         var output = image
             .transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
             .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
@@ -79,12 +90,13 @@ final class PreviewRenderer: NSObject, MTKViewDelegate {
 
 struct PreviewView: UIViewRepresentable {
     let renderer: PreviewRenderer
+    var fps = 30
 
     func makeUIView(context: Context) -> MTKView {
         let view = MTKView(frame: .zero, device: renderer.device)
         view.framebufferOnly = false
         view.colorPixelFormat = .bgra8Unorm
-        view.preferredFramesPerSecond = 30
+        view.preferredFramesPerSecond = fps
         view.enableSetNeedsDisplay = false
         view.isPaused = false
         view.autoResizeDrawable = true
