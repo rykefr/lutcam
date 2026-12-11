@@ -232,8 +232,6 @@ final class CameraModel: NSObject, ObservableObject {
     /// Prepara la sesión para foto o vídeo. Entre begin/commitConfiguration, en sessionQueue.
     private func applyMode(_ mode: CaptureMode, device: AVCaptureDevice) {
         sessionMode = mode
-        // En foto los fotogramas solo son para el visor: que lleguen ya a tamaño de pantalla.
-        videoOutput.deliversPreviewSizedOutputBuffers = mode == .photo
         if mode == .video {
             if session.outputs.contains(photoOutput) { session.removeOutput(photoOutput) }
             attachAudio()
@@ -312,9 +310,15 @@ final class CameraModel: NSObject, ObservableObject {
         let colorSpace = device.activeColorSpace
         if format != current { device.activeFormat = format }
         if format.supportedColorSpaces.contains(colorSpace) { device.activeColorSpace = colorSpace }
-        device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 60)
+        // Las duraciones salen del propio rango de la cámara: un valor fuera de rango cierra la app.
+        func inRange(_ t: CMTime) -> Bool {
+            CMTimeCompare(t, range.minFrameDuration) >= 0 && CMTimeCompare(t, range.maxFrameDuration) <= 0
+        }
+        let sixty = CMTime(value: 1, timescale: 60)
+        device.activeVideoMinFrameDuration = inRange(sixty) ? sixty : range.minFrameDuration
         // Con poca luz puede bajar a 30 fps para no oscurecer el visor.
-        device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: range.minFrameRate <= 30 ? 30 : 60)
+        let thirty = CMTime(value: 1, timescale: 30)
+        if inRange(thirty) { device.activeVideoMaxFrameDuration = thirty }
         device.unlockForConfiguration()
     }
 
