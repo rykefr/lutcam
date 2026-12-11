@@ -214,8 +214,17 @@ final class CameraModel: NSObject, ObservableObject {
             if connection.isVideoRotationAngleSupported(90) {
                 connection.videoRotationAngle = 90 // vista en vertical
             }
+            // Nada de estabilización "automática": elige la cinemática, que retiene segundos de imagen,
+            // y el visor (que enseña lo mismo que se graba) iba con mucho retraso. La de visor no tiene retraso;
+            // el estabilizador óptico de la cámara sigue funcionando igual.
             if connection.isVideoStabilizationSupported {
-                connection.preferredVideoStabilizationMode = sessionMode == .video ? .auto : .off
+                var stabilization: AVCaptureVideoStabilizationMode = .off
+                if sessionMode == .video, #available(iOS 18.0, *),
+                   let format = sessionDevice?.activeFormat,
+                   format.isVideoStabilizationModeSupported(.previewOptimized) {
+                    stabilization = .previewOptimized
+                }
+                connection.preferredVideoStabilizationMode = stabilization
             }
         }
     }
@@ -223,6 +232,8 @@ final class CameraModel: NSObject, ObservableObject {
     /// Prepara la sesión para foto o vídeo. Entre begin/commitConfiguration, en sessionQueue.
     private func applyMode(_ mode: CaptureMode, device: AVCaptureDevice) {
         sessionMode = mode
+        // En foto los fotogramas solo son para el visor: que lleguen ya a tamaño de pantalla.
+        videoOutput.deliversPreviewSizedOutputBuffers = mode == .photo
         if mode == .video {
             if session.outputs.contains(photoOutput) { session.removeOutput(photoOutput) }
             attachAudio()
@@ -235,6 +246,7 @@ final class CameraModel: NSObject, ObservableObject {
             }
             session.automaticallyConfiguresCaptureDeviceForWideColor = true
             if session.canSetSessionPreset(.photo) { session.sessionPreset = .photo }
+            // El formato a 60 fps se elige en deviceChanged, cuando el preset de foto ya está aplicado.
         }
         configureConnections()
     }
@@ -258,6 +270,52 @@ final class CameraModel: NSObject, ObservableObject {
             self.audioInput = nil
         }
         if session.outputs.contains(audioOutput) { session.removeOutput(audioOutput) }
+    }
+
+    /// Visor a 60 fps en modo foto. El formato por defecto de las fotos va a 30 fps; se busca uno con la misma
+    /// forma, la misma resolución máxima de foto y la misma calidad de procesado que llegue a 60 fps.
+    /// Con poca luz baja solo a 30 fps (como la cámara del iPhone). Si no hay ninguno, se queda como estaba.
+    private func applyPhotoFormat(_ device: AVCaptureDevice) {
+        let current = device.activeFormat
+        func area(_ d: CMVideoDimensions) -> Int { Int(d.width) * Int(d.height) }
+        func maxPhoto(_ f: AVCaptureDevice.Format) -> Int { f.supportedMaxPhotoDimensions.map(area).max() ?? 0 }
+        func supports60(_ f: AVCaptureDevice.Format) -> Bool {
+            f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= 60 }
+        }
+
+        var chosen: AVCaptureDevice.Format? = supports60(current) ? current : nil
+        if chosen == nil {
+            let dims = CMVideoFormatDescriptionGetDimensions(current.formatDescription)
+            let ratio = Double(dims.width) / Double(max(dims.height, 1))
+            let subtype = CMFormatDescriptionGetMediaSubType(current.formatDescription)
+            let bestPhoto = maxPhoto(current)
+            let candidates = device.formats.filter { f in
+                let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+                return abs(Double(d.width) / Double(max(d.height, 1)) - ratio) < 0.01
+                    && CMFormatDescriptionGetMediaSubType(f.formatDescription) == subtype
+                    && supports60(f)
+                    && maxPhoto(f) >= bestPhoto
+                    && (!current.isHighPhotoQualitySupported || f.isHighPhotoQualitySupported)
+                    && f.supportedColorSpaces.contains(device.activeColorSpace)
+            }
+            chosen = candidates
+                .filter { !$0.isVideoBinned }
+                .max { area(CMVideoFormatDescriptionGetDimensions($0.formatDescription))
+                    < area(CMVideoFormatDescriptionGetDimensions($1.formatDescription)) }
+                ?? candidates.last
+        }
+        guard let format = chosen,
+              let range = format.videoSupportedFrameRateRanges.first(where: { $0.maxFrameRate >= 60 }) else { return }
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        guard (try? device.lockForConfiguration()) != nil else { return }
+        let colorSpace = device.activeColorSpace
+        if format != current { device.activeFormat = format }
+        if format.supportedColorSpaces.contains(colorSpace) { device.activeColorSpace = colorSpace }
+        device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 60)
+        // Con poca luz puede bajar a 30 fps para no oscurecer el visor.
+        device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: range.minFrameRate <= 30 ? 30 : 60)
+        device.unlockForConfiguration()
     }
 
     /// Elige el formato de vídeo (1080/4K y fps). Si la cámara no llega, baja a lo más parecido.
@@ -293,6 +351,7 @@ final class CameraModel: NSObject, ObservableObject {
     /// Ajustes que dependen de la cámara elegida. En sessionQueue, después de commitConfiguration.
     private func deviceChanged(_ device: AVCaptureDevice) {
         if session.outputs.contains(photoOutput) {
+            applyPhotoFormat(device)
             photoOutput.maxPhotoQualityPrioritization = .quality
             if let biggest = device.activeFormat.supportedMaxPhotoDimensions.max(by: {
                 Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height)
@@ -404,6 +463,7 @@ final class CameraModel: NSObject, ObservableObject {
             guard self.configured, self.sessionMode == .video, let device = self.sessionDevice else { return }
             self.session.beginConfiguration()
             self.applyVideoFormat(device)
+            self.configureConnections()
             self.session.commitConfiguration()
             self.deviceChanged(device)
         }
@@ -704,6 +764,8 @@ final class CameraModel: NSObject, ObservableObject {
 // MARK: - Vista previa en directo
 
 extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
+    /// Lado corto máximo de la imagen del visor.
+    static let previewShort: CGFloat = 1284
     /// Llega por videoQueue: fotogramas de la cámara y, al grabar vídeo, también el audio.
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         if output === audioOutput {
@@ -712,6 +774,15 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAu
         }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         var image = CIImage(cvPixelBuffer: pixelBuffer)
+        // Si no se graba, el visor no necesita más que la pantalla: en 4K se procesaban 4 veces más
+        // píxeles de los que se ven. (El grano y el bloom van en proporción, se ven igual.)
+        if recorder == nil, pendingRecording == nil {
+            let short = min(image.extent.width, image.extent.height)
+            if short > CameraModel.previewShort {
+                let k = CameraModel.previewShort / short
+                image = image.transformed(by: CGAffineTransform(scaleX: k, y: k))
+            }
+        }
         let (lut, amount, mirrored, look) = snapshot()
         if mirrored { image = image.mirroredHorizontally() }
         image = FilmEffects.bloom(image, amount: look.bloom)

@@ -140,7 +140,7 @@ struct ContentView: View {
     private var viewfinder: some View {
         GeometryReader { geo in
             ZStack {
-                PreviewView(renderer: camera.renderer)
+                PreviewView(renderer: camera.renderer, fps: 60)
 
                 if let p = focusPoint {
                     RoundedRectangle(cornerRadius: 4)
