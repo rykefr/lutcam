@@ -1,6 +1,7 @@
 import AVKit
 import PhotosUI
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @ObservedObject var camera: CameraModel
@@ -19,6 +20,7 @@ struct ContentView: View {
     @State private var dragStartIntensity = 0.0
     @State private var showIntensityHUD = false
     @State private var hudID = 0
+    @State private var showLUTList = false
 
     private static let haptic = UISelectionFeedbackGenerator()
 
@@ -95,6 +97,9 @@ struct ContentView: View {
             pickedItem = nil
             openEditor(item)
         }
+        .sheet(isPresented: $showLUTList) {
+            LUTListView(camera: camera)
+        }
         .fullScreenCover(item: $editor, onDismiss: { camera.start() }) { model in
             EditorView(editor: model) { thumb in
                 if let thumb { camera.setThumbnail(thumb) }
@@ -121,10 +126,19 @@ struct ContentView: View {
             Spacer()
             VStack(spacing: 6) {
                 HStack(spacing: 8) {
-                    Text(camera.currentLUT?.name ?? "Cargando…")
-                        .font(.system(size: 17, weight: .semibold))
+                    // Toca el nombre → lista de LUTs (y añadir los tuyos).
+                    Button { showLUTList = true } label: {
+                        HStack(spacing: 4) {
+                            Text(camera.currentLUT?.name ?? "Cargando…")
+                                .font(.system(size: 17, weight: .semibold))
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.6))
+                        }
                         .foregroundStyle(.white)
-                        .lineLimit(1)
+                    }
+                    .disabled(camera.recording)
                     if camera.currentLUT != nil {
                         // Doble toque en el % → vuelve al 40 %.
                         Text("\(percent)%")
@@ -137,12 +151,18 @@ struct ContentView: View {
                             }
                     }
                 }
-                HStack(spacing: 5) {
-                    ForEach(camera.luts.indices, id: \.self) { i in
-                        Circle()
-                            .fill(i == camera.lutIndex ? Color.yellow : Color.white.opacity(0.3))
-                            .frame(width: 5, height: 5)
+                if camera.luts.count <= 30 {
+                    HStack(spacing: 5) {
+                        ForEach(camera.luts.indices, id: \.self) { i in
+                            Circle()
+                                .fill(i == camera.lutIndex ? Color.yellow : Color.white.opacity(0.3))
+                                .frame(width: 5, height: 5)
+                        }
                     }
+                } else {
+                    Text("\(camera.lutIndex + 1) / \(camera.luts.count)")
+                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.6))
                 }
             }
             Spacer()
@@ -630,6 +650,101 @@ struct ContentView: View {
 }
 
 /// Tiempo de grabación (mm:ss).
+/// Todos los LUTs: tocar uno lo pone; "Añadir" importa archivos .cube desde Archivos;
+/// los tuyos se borran deslizando a la izquierda.
+private struct LUTListView: View {
+    @ObservedObject var camera: CameraModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var importing = false
+    @State private var busy = false
+    @State private var notice: String?
+
+    private var builtIn: [LUT] { camera.luts.filter { !$0.isCustom } }
+    private var custom: [LUT] { camera.luts.filter { $0.isCustom } }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Button { importing = true } label: {
+                        HStack {
+                            Label("Añadir LUT (.cube)", systemImage: "plus.circle.fill")
+                            Spacer()
+                            if busy { ProgressView() }
+                        }
+                    }
+                    .disabled(busy)
+                } footer: {
+                    Text("Elige uno o varios archivos .cube desde Archivos (iCloud, descargas…). Se guardan dentro de la app.")
+                }
+
+                Section {
+                    if custom.isEmpty {
+                        Text("Aún no has añadido ninguno.")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(custom) { lut in row(lut) }
+                        .onDelete { offsets in
+                            let doomed = offsets.map { custom[$0] }
+                            doomed.forEach { camera.deleteLUT($0) }
+                        }
+                } header: {
+                    Text("Mis LUTs")
+                } footer: {
+                    if !custom.isEmpty { Text("Desliza a la izquierda para borrar uno.") }
+                }
+
+                Section("Incluidos") {
+                    ForEach(builtIn) { lut in row(lut) }
+                }
+            }
+            .navigationTitle("LUTs")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Listo") { dismiss() }
+                }
+            }
+            .fileImporter(isPresented: $importing, allowedContentTypes: [.data], allowsMultipleSelection: true) { result in
+                guard case .success(let urls) = result, !urls.isEmpty else { return }
+                busy = true
+                camera.importLUTs(from: urls) { added, failed in
+                    busy = false
+                    if failed.isEmpty {
+                        dismiss()
+                    } else {
+                        let list = failed.joined(separator: ", ")
+                        notice = added > 0
+                            ? "Añadidos \(added). No se pudieron leer: \(list). Tienen que ser LUTs 3D en formato .cube."
+                            : "No se pudo leer: \(list). Tiene que ser un LUT 3D en formato .cube."
+                    }
+                }
+            }
+            .alert("Aviso", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(notice ?? "")
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func row(_ lut: LUT) -> some View {
+        Button {
+            if let i = camera.luts.firstIndex(where: { $0 === lut }) { camera.selectLUT(at: i) }
+            dismiss()
+        } label: {
+            HStack {
+                Text(lut.name).foregroundStyle(.primary)
+                Spacer()
+                if camera.currentLUT === lut {
+                    Image(systemName: "checkmark").foregroundStyle(Color.yellow)
+                }
+            }
+        }
+    }
+}
+
 private struct RecordingTimer: View {
     let start: Date
 

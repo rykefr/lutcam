@@ -489,14 +489,11 @@ final class CameraModel: NSObject, ObservableObject {
         guard !lutsRequested else { return }
         lutsRequested = true
         DispatchQueue.global(qos: .userInitiated).async {
-            var urls: [URL] = []
-            if let folder = Bundle.main.resourceURL?.appendingPathComponent("LUTs") {
-                urls = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-            }
-            let loaded = urls
-                .filter { $0.pathExtension.lowercased() == "cube" }
-                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            let builtIn = CameraModel.cubeFiles(in: Bundle.main.resourceURL?.appendingPathComponent("LUTs"))
                 .compactMap { LUT(url: $0) }
+            let custom = CameraModel.cubeFiles(in: CameraModel.customFolder)
+                .compactMap { LUT(url: $0, custom: true) }
+            let loaded = builtIn + custom
 
             DispatchQueue.main.async {
                 self.luts = loaded
@@ -526,6 +523,93 @@ final class CameraModel: NSObject, ObservableObject {
         restoringIntensity = false
 
         setActive(lut: lut, intensity: Float(intensity))
+    }
+
+    private static func cubeFiles(in folder: URL?) -> [URL] {
+        guard let folder else { return [] }
+        return ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension.lowercased() == "cube" }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+    }
+
+    /// Donde se guardan los LUTs que añade el usuario (se conservan al actualizar la app).
+    static var customFolder: URL? {
+        guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
+        let folder = base.appendingPathComponent("LUTs", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
+    }
+
+    /// Añade archivos .cube elegidos en Archivos. Llama a `completion` con cuántos se añadieron
+    /// y los nombres de los que no se pudieron leer.
+    func importLUTs(from urls: [URL], completion: @escaping (_ added: Int, _ failed: [String]) -> Void) {
+        let taken = Set(luts.map { $0.name.lowercased() })
+        DispatchQueue.global(qos: .userInitiated).async {
+            var names = taken
+            var added: [LUT] = []
+            var failed: [String] = []
+            guard let folder = CameraModel.customFolder else {
+                DispatchQueue.main.async { completion(0, urls.map { $0.lastPathComponent }) }
+                return
+            }
+            for url in urls {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                let fileName = url.lastPathComponent
+                guard url.pathExtension.lowercased() == "cube", let data = try? Data(contentsOf: url) else {
+                    failed.append(fileName)
+                    continue
+                }
+                // Nombre único: "Mi LUT", "Mi LUT 2"…
+                let base = url.deletingPathExtension().lastPathComponent.trimmingCharacters(in: .whitespaces)
+                var name = base.isEmpty ? "LUT" : base
+                var n = 2
+                while names.contains(name.lowercased()) {
+                    name = "\(base) \(n)"
+                    n += 1
+                }
+                let destination = folder.appendingPathComponent(name).appendingPathExtension("cube")
+                guard (try? data.write(to: destination, options: .atomic)) != nil,
+                      let lut = LUT(url: destination, custom: true) else {
+                    try? FileManager.default.removeItem(at: destination)
+                    failed.append(fileName)
+                    continue
+                }
+                names.insert(name.lowercased())
+                added.append(lut)
+            }
+            DispatchQueue.main.async {
+                if !added.isEmpty {
+                    let current = self.currentLUT
+                    let builtIn = self.luts.filter { !$0.isCustom }
+                    let custom = (self.luts.filter { $0.isCustom } + added).sorted {
+                        $0.name.localizedStandardCompare($1.name) == .orderedAscending
+                    }
+                    self.luts = builtIn + custom
+                    // Se queda puesto el primero de los nuevos.
+                    let first = added[0]
+                    self.selectLUT(at: self.luts.firstIndex { $0 === first } ?? self.luts.firstIndex { $0 === current } ?? 0)
+                }
+                completion(added.count, failed)
+            }
+        }
+    }
+
+    /// Borra un LUT añadido por el usuario.
+    func deleteLUT(_ lut: LUT) {
+        guard lut.isCustom, let index = luts.firstIndex(where: { $0 === lut }) else { return }
+        try? FileManager.default.removeItem(at: lut.url)
+        UserDefaults.standard.removeObject(forKey: "intensity.\(lut.name)")
+        let current = currentLUT
+        luts.remove(at: index)
+        if luts.isEmpty {
+            lutIndex = 0
+            setActive(lut: nil, intensity: Float(intensity))
+        } else if current === lut {
+            selectLUT(at: min(index, luts.count - 1))
+        } else if let i = luts.firstIndex(where: { $0 === current }) {
+            lutIndex = i
+        }
     }
 
     func nextLUT() { selectLUT(at: lutIndex + 1); tick() }

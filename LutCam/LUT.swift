@@ -7,12 +7,18 @@ final class LUT: Identifiable {
     let name: String
     let dimension: Int
     let cubeData: Data
+    /// Archivo del que sale. Los LUTs añadidos por el usuario viven en Application Support/LUTs.
+    let url: URL
+    let isCustom: Bool
 
     var id: String { name }
 
     private static let lutColorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
 
-    init?(url: URL) {
+    /// Mayor tamaño que se pasa a Core Image; los de 65 (los de Resolve, por ejemplo) se reducen a 64.
+    private static let maxDimension = 64
+
+    init?(url: URL, custom: Bool = false) {
         guard let raw = try? Data(contentsOf: url) else { return nil }
         let text = String(decoding: raw, as: UTF8.self)
 
@@ -24,7 +30,8 @@ final class LUT: Identifiable {
             guard let first = line.first, first != "#" else { continue }
 
             if first.isLetter {
-                if line.hasPrefix("LUT_3D_SIZE"), let last = line.split(separator: " ").last, let n = Int(last) {
+                if line.hasPrefix("LUT_3D_SIZE"), let last = line.split(whereSeparator: \.isWhitespace).last, let n = Int(last),
+                   n > 1, n <= 256 {
                     size = n
                     values.reserveCapacity(n * n * n * 4)
                 }
@@ -41,10 +48,43 @@ final class LUT: Identifiable {
         }
 
         guard size > 1, values.count == size * size * size * 4 else { return nil }
+        if size > LUT.maxDimension {
+            values = LUT.resample(values, from: size, to: LUT.maxDimension)
+            size = LUT.maxDimension
+        }
 
         self.name = url.deletingPathExtension().lastPathComponent
         self.dimension = size
         self.cubeData = values.withUnsafeBufferPointer { Data(buffer: $0) }
+        self.url = url
+        self.isCustom = custom
+    }
+
+    /// Cambia el tamaño del cubo con interpolación trilineal (rojo varía más rápido, como en .cube).
+    private static func resample(_ src: [Float], from n: Int, to m: Int) -> [Float] {
+        var out = [Float](repeating: 1, count: m * m * m * 4)
+        let scale = Float(n - 1) / Float(m - 1)
+        func at(_ r: Int, _ g: Int, _ b: Int, _ c: Int) -> Float { src[((b * n + g) * n + r) * 4 + c] }
+        for b in 0..<m {
+            let fb = Float(b) * scale, b0 = min(Int(fb), n - 2), tb = fb - Float(b0)
+            for g in 0..<m {
+                let fg = Float(g) * scale, g0 = min(Int(fg), n - 2), tg = fg - Float(g0)
+                for r in 0..<m {
+                    let fr = Float(r) * scale, r0 = min(Int(fr), n - 2), tr = fr - Float(r0)
+                    let o = ((b * m + g) * m + r) * 4
+                    for c in 0..<3 {
+                        let c00 = at(r0, g0, b0, c) * (1 - tr) + at(r0 + 1, g0, b0, c) * tr
+                        let c10 = at(r0, g0 + 1, b0, c) * (1 - tr) + at(r0 + 1, g0 + 1, b0, c) * tr
+                        let c01 = at(r0, g0, b0 + 1, c) * (1 - tr) + at(r0 + 1, g0, b0 + 1, c) * tr
+                        let c11 = at(r0, g0 + 1, b0 + 1, c) * (1 - tr) + at(r0 + 1, g0 + 1, b0 + 1, c) * tr
+                        let c0 = c00 * (1 - tg) + c10 * tg
+                        let c1 = c01 * (1 - tg) + c11 * tg
+                        out[o + c] = c0 * (1 - tb) + c1 * tb
+                    }
+                }
+            }
+        }
+        return out
     }
 
     /// Aplica el LUT con una intensidad de 0 a 1.
