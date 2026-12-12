@@ -4,7 +4,7 @@ App de cámara para iPhone: aplica tus LUTs en directo y guarda las fotos y víd
 
 ## Uso
 - **Desliza** a izquierda/derecha sobre el visor (o toca las flechas) para cambiar de LUT.
-- **Intensidad**: barra amarilla. Empieza al 40 % y cada LUT recuerda la suya. Doble toque en el % → vuelve a 40 %.
+- **Intensidad**: desliza arriba/abajo en cualquier punto del visor, como el volumen del iPhone (0–100 %). Empieza al 40 % y cada LUT recuerda la suya. El % sale junto al nombre del LUT; doble toque en él → vuelve a 40 %.
 - **0.5× / 1× / 3×** o pellizca para hacer zoom. Toca el visor para enfocar.
 - **Disparar**: botón blanco o **botones de volumen**.
 - La miniatura abre la app Fotos.

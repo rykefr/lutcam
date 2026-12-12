@@ -14,6 +14,13 @@ struct ContentView: View {
     @State private var pickedItem: PhotosPickerItem?
     @State private var editor: EditorModel?
     @State private var opening = false
+    /// Gesto en el visor: horizontal cambia de LUT, vertical la intensidad. Se decide al empezar a mover el dedo.
+    @State private var dragAxis: Axis?
+    @State private var dragStartIntensity = 0.0
+    @State private var showIntensityHUD = false
+    @State private var hudID = 0
+
+    private static let haptic = UISelectionFeedbackGenerator()
 
     private let headerHeight: CGFloat = 52
     private var tall: Bool { camera.mode == .video || camera.aspect == .sixteenNine }
@@ -113,10 +120,23 @@ struct ContentView: View {
             }
             Spacer()
             VStack(spacing: 6) {
-                Text(camera.currentLUT?.name ?? "Cargando…")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
+                HStack(spacing: 8) {
+                    Text(camera.currentLUT?.name ?? "Cargando…")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    if camera.currentLUT != nil {
+                        // Doble toque en el % → vuelve al 40 %.
+                        Text("\(percent)%")
+                            .font(.system(size: 15, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(Color.yellow)
+                            .contentShape(Rectangle())
+                            .onTapGesture(count: 2) {
+                                camera.intensity = CameraModel.defaultIntensity
+                                flashIntensityHUD()
+                            }
+                    }
+                }
                 HStack(spacing: 5) {
                     ForEach(camera.luts.indices, id: \.self) { i in
                         Circle()
@@ -150,6 +170,13 @@ struct ContentView: View {
                         .allowsHitTesting(false)
                 }
 
+                intensityHUD
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                    .padding(.trailing, 18)
+                    .opacity(showIntensityHUD ? 1 : 0)
+                    .animation(.easeOut(duration: showIntensityHUD ? 0.1 : 0.4), value: showIntensityHUD)
+                    .allowsHitTesting(false)
+
                 Color.black
                     .opacity(camera.shutterFlash ? 0.85 : 0)
                     .animation(.easeOut(duration: 0.12), value: camera.shutterFlash)
@@ -172,8 +199,38 @@ struct ContentView: View {
                 }
             }
             .gesture(
-                DragGesture(minimumDistance: 25)
+                DragGesture(minimumDistance: 10)
+                    .onChanged { value in
+                        guard pinchBase == nil else { return }
+                        if dragAxis == nil {
+                            let dx = value.translation.width, dy = value.translation.height
+                            dragAxis = abs(dy) > abs(dx) ? .vertical : .horizontal
+                            if dragAxis == .vertical {
+                                dragStartIntensity = camera.intensity
+                                Self.haptic.prepare()
+                                hudID += 1
+                                showIntensityHUD = true
+                            }
+                        }
+                        guard dragAxis == .vertical else { return }
+                        // Como el volumen: arriba más, abajo menos. Recorrer ~60 % del visor va de 0 a 100.
+                        let span = max(Double(geo.size.height) * 0.6, 240)
+                        let raw = dragStartIntensity - Double(value.translation.height) / span
+                        let next = (min(1, max(0, raw)) * 100).rounded() / 100
+                        guard next != camera.intensity else { return }
+                        let oldStep = Int((camera.intensity * 100).rounded()) / 10
+                        let newStep = Int((next * 100).rounded()) / 10
+                        camera.intensity = next
+                        if newStep != oldStep || next == 0 || next == 1 { Self.haptic.selectionChanged() }
+                    }
                     .onEnded { value in
+                        let axis = dragAxis
+                        dragAxis = nil
+                        if axis == .vertical {
+                            hideIntensityHUD()
+                            return
+                        }
+                        guard pinchBase == nil else { return }
                         let dx = value.translation.width
                         guard abs(dx) > abs(value.translation.height), abs(dx) > 50 else { return }
                         if dx < 0 { camera.nextLUT() } else { camera.previousLUT() }
@@ -182,7 +239,14 @@ struct ContentView: View {
             .simultaneousGesture(
                 MagnificationGesture()
                     .onChanged { scale in
-                        if pinchBase == nil { pinchBase = camera.zoomFactor }
+                        if pinchBase == nil {
+                            pinchBase = camera.zoomFactor
+                            // Si el primer dedo ya estaba cambiando la intensidad, se deja como estaba.
+                            if dragAxis == .vertical {
+                                camera.intensity = dragStartIntensity
+                                hideIntensityHUD()
+                            }
+                        }
                         camera.setZoom((pinchBase ?? 1) * scale, animated: false)
                     }
                     .onEnded { _ in pinchBase = nil }
@@ -230,7 +294,6 @@ struct ContentView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             zoomBar
-            intensityBar
             modeRow
             HStack {
                 thumbnailButton
@@ -469,20 +532,44 @@ struct ContentView: View {
         .disabled(camera.switching || camera.recording)
     }
 
-    private var intensityBar: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "circle.lefthalf.filled")
-                .foregroundStyle(.white.opacity(0.7))
-            Slider(value: $camera.intensity, in: 0...1)
-                .tint(.yellow)
-            Text("\(Int((camera.intensity * 100).rounded()))%")
-                .font(.system(size: 15, weight: .medium).monospacedDigit())
+    // MARK: Intensidad (deslizar arriba/abajo en el visor)
+
+    private var percent: Int { Int((camera.intensity * 100).rounded()) }
+
+    /// Barra vertical tipo volumen del iPhone, a la derecha del visor, mientras se desliza.
+    private var intensityHUD: some View {
+        VStack(spacing: 10) {
+            Text("\(percent)%")
+                .font(.system(size: 17, weight: .semibold).monospacedDigit())
                 .foregroundStyle(.white)
-                .frame(width: 50, alignment: .trailing)
-                .contentShape(Rectangle())
-                .onTapGesture(count: 2) { camera.intensity = CameraModel.defaultIntensity }
+                .shadow(color: .black.opacity(0.6), radius: 3)
+            ZStack(alignment: .bottom) {
+                Capsule().fill(.ultraThinMaterial)
+                Capsule()
+                    .fill(Color.yellow)
+                    .frame(height: 190 * camera.intensity)
+            }
+            .frame(width: 10, height: 190)
+            .clipShape(Capsule())
+            .shadow(color: .black.opacity(0.35), radius: 4)
+            Image(systemName: "circle.lefthalf.filled")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.white)
+                .shadow(color: .black.opacity(0.6), radius: 3)
         }
-        .padding(.horizontal, 24)
+    }
+
+    private func hideIntensityHUD() {
+        hudID += 1
+        let current = hudID
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+            if hudID == current { showIntensityHUD = false }
+        }
+    }
+
+    private func flashIntensityHUD() {
+        showIntensityHUD = true
+        hideIntensityHUD()
     }
 
     private var shutterButton: some View {
